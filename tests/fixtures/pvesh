@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 5 && $1 == --noproxy && $2 == get && $4 == --output-format && $5 == json ]] || exit 90
+[[ -z ${PVE_EVENTS:-} ]] || printf 'pvesh:%s\n' "$3" >>"$PVE_EVENTS"
+case "$3" in
+  /nodes/"$(hostname -s)"/lxc)
+    if [[ ${PVE_INVENTORY_FAIL:-no} == yes ]]; then
+      printf '[]\n'
+      echo 'mock inventory transport error' >&2
+      exit 17
+    fi
+    if [ -n "${PVE_INVENTORY_FILE:-}" ]; then
+      cat "$PVE_INVENTORY_FILE"
+    else
+      printf '[{"vmid":101,"status":"running","name":"demo","type":"lxc"}]\n'
+    fi
+    ;;
+  /nodes/"$(hostname -s)"/lxc/*/config)
+    id=${3%/config}
+    cat "${PVE_CONFIG_DIR:?}/${id##*/}.json"
+    ;;
+  *) exit 91 ;;
+esac

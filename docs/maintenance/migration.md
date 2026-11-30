@@ -12,9 +12,9 @@ New authoritative config:
 /etc/update-community-apps.conf
 ```
 
-After successful migration, editing the old config does not affect the updater. Migration preserves these legacy values when they exist:
+Migration runs when a supported installer operation needs it (Edit on save, Run Now, Dry Run, or Update), or explicitly with `install.sh --migrate-only`. Opening and canceling the installer does not migrate anything. After successful migration, editing the old config does not affect the updater. Migration preserves these legacy values when they exist:
 
-- selected containers from `CONTAINER_IDS`
+- selected containers from `CONTAINER_IDS` or `CONTAINERS` (default mode is `include`)
 - backup storage from `BACKUP_STORAGE`
 - backup enablement from `BACKUP`
 - notification preference from `NOTIFY`

@@ -1,6 +1,6 @@
 # First run
 
-Use a dry run first. It verifies configuration, locking, upstream cache refresh, logging, status writing, and notifications without applying application updates.
+Use a dry run first. It verifies configuration, locking, upstream cache refresh, logging, status writing, and notifications without applying application updates or backups. The upstream [dry run](../guide/running.md) can still start stopped LXCs and repair an old update URL.
 
 ```bash
 /usr/local/bin/update-community-apps.sh --dry-run

@@ -6,7 +6,7 @@ Run as root on the Proxmox VE node:
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/Skulldorom/PVE-Cron-LXC-Apps-Update/main/install.sh)"
 ```
 
-The installer asks for containers, schedule frequency, hour/day, notifications, backups, backup storage when backups are enabled, and scheduled dry-run behavior.
+The installer asks for container selection mode and a selection preview, schedule frequency, hour/day, notifications, backups, backup storage when backups are enabled, and scheduled dry-run behavior.
 
 ## What gets installed
 

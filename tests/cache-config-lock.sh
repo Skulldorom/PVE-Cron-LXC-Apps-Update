@@ -17,6 +17,7 @@ EVENTS="$TMPDIR/events.log"
 CURL_LOG="$TMPDIR/curl.log"
 HC_LOG="$TMPDIR/hc.log"
 mkdir -p "$FAKE_BIN" "$LOG_DIR" "$UPSTREAM_LOG_DIR" "$CACHE_DIR"
+install -m 0755 "$ROOT/tests/fixtures/pvesh" "$FAKE_BIN/pvesh"
 : >"$EVENTS"; : >"$CURL_LOG"; : >"$HC_LOG"
 
 cat >"$FAKE_BIN/curl" <<'CURL'

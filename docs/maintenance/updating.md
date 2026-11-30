@@ -21,11 +21,11 @@ The **Update** flow downloads the candidate worker from GitHub, compares it with
 Preserved during worker updates:
 
 - `/etc/update-community-apps.conf`
-- selected containers
+- selection mode, include IDs and exclusions
 - schedule
 - dry-run setting
 - backup setting and storage
-- notification setting
+- notification setting, reboot policy, cache policy and Healthchecks URL
 - supported logrotate retention settings
 
 These commands identify the installed local worker:
@@ -36,3 +36,7 @@ sha256sum /usr/local/bin/update-community-apps.sh
 ```
 
 They are useful for support and comparison, but by themselves they do not prove the worker matches the current GitHub `main`. Use the installer **Update** menu when you need to know whether a newer updater is available.
+
+## Rollback
+
+Save `/etc/update-community-apps.conf` and the worker before replacing either. Existing include configurations need no mode change or reinstall. An older worker does not understand dynamic modes: pause scheduled runs, restore the matching previous worker/config pair or switch to `include` with explicit IDs before using it, verify legacy positional cron arguments, then resume the schedule. Do not translate `all` or `exclude` to an empty include list. The wrapper and worker paths are unchanged; there is no new installed helper to remove.

@@ -11,4 +11,4 @@ BACKUP="no"
 BACKUP_STORAGE=""
 ```
 
-The worker runs upstream with `var_continue_on_error=yes`. Overall success/failure comes from upstream. If upstream reports backup or update failures, the wrapper records a non-zero result, writes status/logs, and sends failure notification/Healthchecks `/fail` when configured. Updating the local worker is separate from application updates.
+The worker requests `var_continue_on_error=yes`, but upstream can still stop on a backup or restore failure. It preserves nonzero upstream exits. A reported `ERROR`, `FAILED`, or `RESTORED` row in the audited upstream summary also causes a failure when upstream exits zero. See the [upstream contract](../development/upstream-contract.md) for detail. Updating the local worker is separate from application updates.

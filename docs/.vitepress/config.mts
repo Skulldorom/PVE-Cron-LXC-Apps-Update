@@ -63,7 +63,8 @@ export default defineConfig({
       ]},
       { text: 'Development', collapsed: true, items: [
         { text: 'Architecture', link: '/development/architecture' },
-        { text: 'Testing', link: '/development/testing' }
+        { text: 'Testing', link: '/development/testing' },
+        { text: 'Upstream contract', link: '/development/upstream-contract' }
       ]}
     ],
     outline: {

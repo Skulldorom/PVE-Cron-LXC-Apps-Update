@@ -16,7 +16,8 @@ LOGROTATE_FILE="${UPDATE_COMMUNITY_APPS_LOGROTATE_FILE:-/etc/logrotate.d/update-
 CONFIG_FILE="${UPDATE_COMMUNITY_APPS_CONFIG_FILE:-/etc/update-community-apps.conf}"
 OLD_CONFIG_FILE="${UPDATE_COMMUNITY_APPS_OLD_CONFIG_FILE:-/etc/update-community-apps/config}"
 WRAPPER_SCRIPT="${UPDATE_COMMUNITY_APPS_WRAPPER_SCRIPT:-/usr/local/bin/update-community-apps-wrapper.sh}"
-TAGS="community-script|proxmox-helper-scripts"
+NODE_NAME="$(hostname -s 2>/dev/null || true)"
+declare -A LXC_LABELS=()
 
 # ── Colour helpers ───────────────────────────────────────────────────────────
 RED='\e[31m'; GREEN='\e[32m'; YELLOW='\e[33m'; BLUE='\e[36m'; NC='\e[0m'
@@ -56,7 +57,7 @@ check_whiptail() {
 
 check_deps() {
   local missing=()
-  for cmd in curl pct vzdump; do
+  for cmd in curl pct pvesh vzdump; do
     command -v "$cmd" &>/dev/null || missing+=("$cmd")
   done
   if [ ${#missing[@]} -gt 0 ]; then
@@ -68,7 +69,7 @@ check_deps() {
     for cmd in "${missing[@]}"; do
       case "$cmd" in
         curl) apt_packages+=("$cmd") ;;
-        pct|vzdump) needs_proxmox_tools=1 ;;
+        pct|pvesh|vzdump) needs_proxmox_tools=1 ;;
       esac
     done
 
@@ -76,31 +77,205 @@ check_deps() {
       msg_info "Install missing Debian packages with: apt install ${apt_packages[*]}"
     fi
     if [ "$needs_proxmox_tools" -eq 1 ]; then
-      msg_info "This installer must run on a Proxmox VE host with Proxmox tools (pct, vzdump) available."
+      msg_info "This installer must run on a Proxmox VE host with Proxmox tools (pct, pvesh, vzdump) available."
     fi
     exit 1
   fi
 }
 
-# ── Discover containers with community-script tags ───────────────────────────
-discover_containers() {
-  local containers container cid cname cstatus formatted
-  containers=$(pct list | tail -n +2 | awk '{print $0 " " $4}')
-  if [ -z "$containers" ]; then
-    return 1
-  fi
-
-  MENU_ITEMS=()
-  while read -r container; do
-    cid=$(echo "$container" | awk '{print $1}')
-    cname=$(echo "$container" | awk '{print $2}')
-    cstatus=$(echo "$container" | awk '{print $3}')
-    formatted=$(printf "%-20s %-10s" "$cname" "$cstatus")
-    if pct config "$cid" 2>/dev/null | grep -qE "[^-][; ](${TAGS}).*"; then
-      MENU_ITEMS+=("$cid" "$formatted" "OFF")
+# BEGIN SHARED SELECTION (kept identical in the standalone installer and worker)
+normalize_container_list() {
+  local value=${1//[[:space:]]/,} id result='' seen=,
+  local -a ids
+  IFS=, read -ra ids <<<"$value"
+  for id in "${ids[@]}"; do
+    [ -n "$id" ] || continue
+    if [[ "$id" =~ ^[0-9]+$ ]]; then
+      id=${id#"${id%%[!0]*}"} # canonical decimal, never Bash octal arithmetic
+      id=${id:-0}
     fi
-  done <<<"$containers"
+    [[ "$seen" == *",$id,"* ]] && continue
+    result+="${result:+,}$id"
+    seen+="$id,"
+  done
+  printf '%s\n' "$result"
 }
+
+list_has_id() { [[ ",$1," == *",$2,"* ]]; }
+valid_id_list() { [[ "$1" =~ ^[0-9]+(,[0-9]+)*$ ]]; }
+
+read_settings() {
+  local file=$1 line key value
+  local -A selection_keys=()
+  CONFIG_LOAD_ERROR=""
+  CONTAINER_MODE=include CONTAINERS='' EXCLUDE_CONTAINERS=''
+  [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    line=$(printf '%s\n' "$line" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+    [ -z "$line" ] && continue
+    if [[ ! "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+      CONFIG_LOAD_ERROR="Malformed config line in $file (expected KEY=value)"
+      return 2
+    fi
+    key="${line%%=*}"
+    value=$(printf '%s\n' "${line#*=}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^"//; s/"$//')
+    [ "$key" != CONTAINER_IDS ] || key=CONTAINERS
+    case "$key" in
+      CONTAINERS)
+        # A spelling that means no IDs must not make stale input look like
+        # explicit opt-in to a dynamic mode.
+        if [[ "$value" == *,* && ! "$value" =~ [^,[:space:]] ]]; then
+          CONFIG_LOAD_ERROR="Invalid CONTAINERS: expected numeric IDs or an empty value"
+          return 2
+        fi
+        ;;
+      EXCLUDE_CONTAINERS)
+        # Unlike a legacy include list, punctuation-only input must not
+        # normalize to an empty exclusion list (which would enroll all LXCs).
+        if [[ ! "$value" =~ ^[[:space:]]*$ && ! "$value" =~ ^[[:space:]]*[0-9]+(([[:space:]]*,[[:space:]]*|[[:space:]]+)[0-9]+)*[[:space:]]*$ ]]; then
+          CONFIG_LOAD_ERROR="Invalid EXCLUDE_CONTAINERS: expected numeric IDs or an empty list"
+          return 2
+        fi
+        ;;
+    esac
+    case "$key" in
+      CONTAINERS|EXCLUDE_CONTAINERS) value=$(normalize_container_list "$value") ;;
+    esac
+    case "$key" in
+      CONTAINER_MODE|CONTAINERS|EXCLUDE_CONTAINERS)
+        if [[ ${selection_keys[$key]+set} && ${selection_keys[$key]} != "$value" ]]; then
+          CONFIG_LOAD_ERROR="Conflicting $key settings (CONTAINERS and CONTAINER_IDS are aliases)"
+          return 2
+        fi
+        selection_keys[$key]=$value
+        printf -v "$key" '%s' "$value"
+        ;;
+      BACKUP_STORAGE|BACKUP|NOTIFY|DRY_RUN|AUTO_REBOOT|UPSTREAM_REFRESH|ALLOW_CACHED_UPSTREAM|HEALTHCHECK_URL)
+        printf -v "$key" '%s' "$value"
+        ;;
+    esac
+  done <"$file" || { CONFIG_LOAD_ERROR="Cannot read config: $file"; return 2; }
+  return 0
+}
+
+validate_selection() {
+  local mode=$1 includes=$2 excludes=$3 allow_empty_include=${4:-no}
+  case "$mode" in
+    include)
+      if ! valid_id_list "$includes" && [[ -n "$includes" || "$allow_empty_include" != yes ]]; then
+        echo "Container IDs must be a comma-separated list of numeric IDs"; return 2
+      fi
+      if [ -n "$excludes" ]; then echo "EXCLUDE_CONTAINERS requires exclude mode"; return 2; fi
+      ;;
+    exclude|all)
+      if [ -n "$includes" ]; then echo "CONTAINERS must be empty in $mode mode"; return 2; fi
+      if [ -n "$excludes" ] && { [ "$mode" = all ] || ! valid_id_list "$excludes"; }; then
+        echo "EXCLUDE_CONTAINERS requires exclude mode and numeric IDs"; return 2
+      fi
+      ;;
+    *) echo "Invalid CONTAINER_MODE: expected include, exclude, or all"; return 2 ;;
+  esac
+}
+
+discover_local_lxcs() {
+  local data rows id state name
+  LOCAL_LXC_IDS=()
+  LXC_LABELS=()
+  INVENTORY_ERROR=""
+  if [[ ! "$NODE_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]]; then
+    INVENTORY_ERROR="Cannot determine local Proxmox node name"; return 1
+  fi
+  if ! data=$(pvesh --noproxy get "/nodes/$NODE_NAME/lxc" --output-format json); then
+    INVENTORY_ERROR="Local LXC inventory query failed (node $NODE_NAME)"; return 1
+  fi
+  # Parse the per-node, LXC-only API. JSON::PP ships with Perl; do not
+  # interpret a failed command, blank output, or a partial response as [].
+  if ! rows=$(LOCAL_NODE="$NODE_NAME" perl -MJSON::PP -0777 -ne '
+    my $rows = decode_json($_);
+    die "expected an LXC array\n" unless ref($rows) eq "ARRAY";
+    my %seen;
+    for my $row (@$rows) {
+      die "invalid LXC row\n" unless ref($row) eq "HASH" &&
+        !ref($row->{vmid}) && ($row->{vmid} // "") =~ /\A[1-9][0-9]{0,8}\z/ &&
+        ($row->{status} // "") =~ /\A(?:running|stopped)\z/ &&
+        (!exists($row->{type}) || ($row->{type} // "") eq "lxc") &&
+        (!exists($row->{node}) || ($row->{node} // "") eq $ENV{LOCAL_NODE}) &&
+        !$seen{$row->{vmid}}++;
+    }
+    for my $row (sort { $a->{vmid} <=> $b->{vmid} } @$rows) {
+      my $name = $row->{name} // "";
+      $name = "" if ref $name;
+      $name =~ s/[^a-zA-Z0-9._-]/?/g;
+      printf "%s\t%s\t%s\n", $row->{vmid}, $row->{status}, $name;
+    }
+  ' 2>/dev/null <<<"$data"); then
+    INVENTORY_ERROR="Malformed local LXC inventory (node $NODE_NAME)"; return 1
+  fi
+  while IFS=$'\t' read -r id state name; do
+    [ -n "$id" ] || continue
+    LOCAL_LXC_IDS+=("$id")
+    LXC_LABELS[$id]="${name:-CT$id} ($state)"
+  done <<<"$rows"
+}
+
+# Return 0 for an exact eligible tag, 1 for no tag, 2 for an unknown result.
+check_community_tags() {
+  local config tags
+  config=$(pvesh --noproxy get "/nodes/$NODE_NAME/lxc/$1/config" --output-format json) || return 2
+  tags=$(perl -MJSON::PP -0777 -ne '
+    my $config = decode_json($_);
+    die "invalid LXC config\n" unless ref($config) eq "HASH";
+    if (exists $config->{tags}) {
+      die "invalid tags field\n" unless defined($config->{tags}) && !ref($config->{tags}) &&
+        $config->{tags} =~ /\A[a-zA-Z0-9_+.\-;,\s]*\z/;
+      print $config->{tags};
+    }
+  ' 2>/dev/null <<<"$config") || return 2
+  tags=${tags//[[:space:],]/;}
+  [[ ";$tags;" == *';community-script;'* || ";$tags;" == *';proxmox-helper-scripts;'* ]]
+}
+
+# Selection is separate from inventory, and does not alter configured lists.
+select_local_lxcs() {
+  local mode=$1 includes=$2 excludes=$3 id tag_status
+  local -a ids
+  SELECTED_IDS=() MISSING_IDS=() SKIPPED_IDS=() ELIGIBILITY_ERRORS=()
+  if [ "$mode" = include ]; then
+    IFS=, read -ra ids <<<"$includes"
+    for id in "${ids[@]}"; do
+      if [[ ${LXC_LABELS[$id]+local} ]]; then
+        SELECTED_IDS+=("$id")
+      else
+        MISSING_IDS+=("$id")
+        SKIPPED_IDS+=("$id:not_local")
+      fi
+    done
+  else
+    IFS=, read -ra ids <<<"$excludes"
+    for id in "${ids[@]}"; do
+      [[ ${LXC_LABELS[$id]+local} ]] || MISSING_IDS+=("$id")
+    done
+    for id in "${LOCAL_LXC_IDS[@]}"; do
+      if list_has_id "$excludes" "$id"; then
+        SKIPPED_IDS+=("$id:excluded")
+      elif check_community_tags "$id"; then
+        SELECTED_IDS+=("$id")
+      else
+        tag_status=$?
+        if [ "$tag_status" -eq 2 ]; then
+          ELIGIBILITY_ERRORS+=("$id")
+          SKIPPED_IDS+=("$id:config_lookup_failed")
+        else
+          SKIPPED_IDS+=("$id:untagged")
+        fi
+      fi
+    done
+  fi
+}
+
+join_ids() { local IFS=,; printf '%s' "$*"; }
+# END SHARED SELECTION
 
 # ── Discover backup-capable storages ─────────────────────────────────────────
 # Uses the same detection logic as the upstream community-scripts update-apps.sh,
@@ -297,13 +472,25 @@ logs_menu() {
   done
 }
 
-# ── Remove current cron entry ────────────────────────────────────────────────
-remove_cron() {
-  if crontab -l -u root 2>/dev/null | grep -qE "${LOCAL_SCRIPT}|${WRAPPER_SCRIPT}"; then
-    (crontab -l -u root 2>/dev/null | grep -vE "${LOCAL_SCRIPT}|${WRAPPER_SCRIPT}") | crontab -u root -
-    return 0
-  fi
-  return 1
+# Match installed script paths literally; leave unrelated cron lines intact.
+cron_entries() {
+  local action=$1
+  awk -v worker="$LOCAL_SCRIPT" -v wrapper="$WRAPPER_SCRIPT" -v action="$action" '
+    { matches = index($0, worker) || index($0, wrapper) }
+    action == "first" && matches { print; exit }
+    action == "other" && !matches { print }
+  '
+}
+
+get_cron_entry() { crontab -l -u root 2>/dev/null | cron_entries first || true; }
+
+replace_cron_entry() {
+  local entry=$1 existing
+  existing=$(crontab -l -u root 2>/dev/null || true)
+  {
+    if [ -n "$existing" ]; then cron_entries other <<<"$existing"; fi
+    if [ -n "$entry" ]; then printf '%s\n' "$entry"; fi
+  } | crontab -u root -
 }
 
 # ── Config file management ──────────────────────────────────────────────────
@@ -311,19 +498,19 @@ write_config() {
   # Write current settings to the config file. Cron now invokes the worker
   # directly; the worker reads this config with a constrained parser (no
   # shell `source`), so arbitrary commands cannot be executed from config.
-  local min hour day month dow
-  min="${1:-0}" hour="${2:-0}" day="${3:-*}" month="${4:-*}" dow="${5:-0}"
-  local ct_ids="${6}" storage="${7}" notify="${8:-yes}" backup="${9:-yes}" dry="${10:-no}"
+  local storage=$1 notify=$2 backup=$3 dry=$4
 
   local tmp config_dir
   config_dir=$(dirname "$CONFIG_FILE")
   mkdir -p "$config_dir" || { msg_error "Failed to create config directory: $config_dir"; return 1; }
   tmp=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX") || return 1
 
-  cat > "$tmp" <<CFGEOF
+  if ! cat > "$tmp" <<CFGEOF
 # Community Apps Update — configuration
 # Generated by install.sh on $(date)
-CONTAINERS="${ct_ids}"
+CONTAINER_MODE="${CONTAINER_MODE:-include}"
+CONTAINERS="${CONTAINERS:-}"
+EXCLUDE_CONTAINERS="${EXCLUDE_CONTAINERS:-}"
 BACKUP_STORAGE="${storage}"
 BACKUP="${backup}"
 NOTIFY="${notify}"
@@ -333,78 +520,59 @@ ALLOW_CACHED_UPSTREAM="${ALLOW_CACHED_UPSTREAM:-yes}"
 DRY_RUN="${dry}"
 HEALTHCHECK_URL="${HEALTHCHECK_URL:-}"
 CFGEOF
-  mv -f "$tmp" "$CONFIG_FILE"
+  then
+    rm -f "$tmp"; return 1
+  fi
+  mv -f "$tmp" "$CONFIG_FILE" || { rm -f "$tmp"; return 1; }
+  write_wrapper
+}
 
+write_wrapper() {
   # Retain the legacy wrapper for backward compatibility with any cron entry
   # that still references it, but the wrapper simply delegates to the worker.
-  cat > "$WRAPPER_SCRIPT" <<WREOF
+  local tmp
+  tmp=$(mktemp "${WRAPPER_SCRIPT}.tmp.XXXXXX") || return 1
+  if ! cat > "$tmp" <<WREOF
 #!/bin/bash
 # Community Apps Update — legacy cron wrapper (compatibility shim)
 # New installs point cron directly at the worker; this shim only exists so
 # pre-existing cron entries keep working unchanged.
 set -uo pipefail
-exec "${LOCAL_SCRIPT}"
+exec "${LOCAL_SCRIPT}" "\$@"
 WREOF
-  chmod 0755 "$WRAPPER_SCRIPT"
+  then
+    rm -f "$tmp"; return 1
+  fi
+  if ! chmod 0755 "$tmp" || ! mv -f "$tmp" "$WRAPPER_SCRIPT"; then
+    rm -f "$tmp"; return 1
+  fi
 }
 
 read_config() {
-  # Parse the config file with a constrained key/value reader (no shell source)
-  # so config files cannot execute arbitrary commands. Sets CONTAINER_IDS,
-  # BACKUP_STORAGE, BACKUP, NOTIFY, DRY_RUN, AUTO_REBOOT, UPSTREAM_REFRESH,
-  # ALLOW_CACHED_UPSTREAM, HEALTHCHECK_URL in the caller's scope. The schedule
-  # is read from crontab via get_schedule(), not stored in the config.
   local file="$CONFIG_FILE"
   [ -f "$file" ] || file="$OLD_CONFIG_FILE"
+  local error
   [ -f "$file" ] || return 1
-
-  local line key value
-  while IFS= read -r line || [ -n "$line" ]; do
-    line="${line%%#*}"
-    line=$(echo "$line" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
-    [ -z "$line" ] && continue
-    [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
-    key="${line%%=*}"
-    value="${line#*=}"
-    value=$(echo "$value" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^"//; s/"$//')
-    case "$key" in
-      CONTAINERS|CONTAINER_IDS) CONTAINER_IDS="$value" ;;
-      BACKUP_STORAGE) BACKUP_STORAGE="$value" ;;
-      BACKUP) BACKUP="$value" ;;
-      NOTIFY) NOTIFY="$value" ;;
-      DRY_RUN) DRY_RUN="$value" ;;
-      AUTO_REBOOT) AUTO_REBOOT="$value" ;;
-      UPSTREAM_REFRESH) UPSTREAM_REFRESH="$value" ;;
-      ALLOW_CACHED_UPSTREAM) ALLOW_CACHED_UPSTREAM="$value" ;;
-      HEALTHCHECK_URL) HEALTHCHECK_URL="$value" ;;
-    esac
-  done <"$file"
-  return 0
+  BACKUP_STORAGE='' BACKUP=yes NOTIFY=yes DRY_RUN=no AUTO_REBOOT=yes
+  UPSTREAM_REFRESH=yes ALLOW_CACHED_UPSTREAM=yes HEALTHCHECK_URL=''
+  if ! read_settings "$file"; then
+    msg_error "$CONFIG_LOAD_ERROR"
+    return 1
+  fi
+  if ! error=$(validate_selection "$CONTAINER_MODE" "$CONTAINERS" "$EXCLUDE_CONTAINERS" yes); then
+    msg_error "$error"
+    return 1
+  fi
 }
 
 # ── Schedule from crontab ────────────────────────────────────────────────────
 get_schedule() {
   # Returns "min hour day month dow" from the cron entry, or the default.
   local entry
-  entry=$(crontab -l -u root 2>/dev/null | grep -E "${LOCAL_SCRIPT}|${WRAPPER_SCRIPT}" | head -1 || true)
+  entry=$(get_cron_entry)
   [ -n "$entry" ] || { echo "0 0 * * 0"; return 0; }
   echo "$entry" | awk '{print $1,$2,$3,$4,$5}'
 }
-legacy_config_value() {
-  local key=$1
-  awk -F= -v key="$key" '
-    $1 == key {
-      value=$0
-      sub(/^[^=]*=/, "", value)
-      gsub(/^"|"$/, "", value)
-      print value
-      exit
-    }
-  ' "$OLD_CONFIG_FILE"
-}
-
-
-
 # ── Migration from previous installation ─────────────────────────────────────
 migrate_legacy_config() {
   # Convert the previous /etc/update-community-apps/config (wrapper + source
@@ -412,32 +580,21 @@ migrate_legacy_config() {
   [ -f "$CONFIG_FILE" ] && return 0
   [ -f "$OLD_CONFIG_FILE" ] || return 0
 
-  local old_ct old_storage old_backup old_notify old_dry
-  old_ct=$(legacy_config_value CONTAINER_IDS)
-  old_storage=$(legacy_config_value BACKUP_STORAGE)
-  old_backup=$(legacy_config_value BACKUP)
-  old_notify=$(legacy_config_value NOTIFY)
-  old_dry=$(legacy_config_value DRY_RUN)
-  AUTO_REBOOT=$(legacy_config_value AUTO_REBOOT)
-  UPSTREAM_REFRESH=$(legacy_config_value UPSTREAM_REFRESH)
-  ALLOW_CACHED_UPSTREAM=$(legacy_config_value ALLOW_CACHED_UPSTREAM)
-  HEALTHCHECK_URL=$(legacy_config_value HEALTHCHECK_URL)
-  [ -z "$old_ct" ] && return 0
+  # Keep migration settings scoped to this operation, not later menu actions.
+  local CONTAINER_MODE CONTAINERS EXCLUDE_CONTAINERS CONFIG_LOAD_ERROR
+  local BACKUP_STORAGE BACKUP NOTIFY DRY_RUN AUTO_REBOOT UPSTREAM_REFRESH ALLOW_CACHED_UPSTREAM HEALTHCHECK_URL
+  read_config || return 1
+  if [ "$CONTAINER_MODE" = include ] && [ -z "$CONTAINERS" ]; then return 0; fi
 
   msg_info "Migrating configuration from ${OLD_CONFIG_FILE} to ${CONFIG_FILE}..."
-
-  local sched mig_min mig_hour mig_day mig_month mig_dow
-  sched=$(get_schedule)
-  read -r mig_min mig_hour mig_day mig_month mig_dow <<< "$sched"
-  write_config "$mig_min" "$mig_hour" "$mig_day" "$mig_month" "$mig_dow" "$old_ct" "$old_storage" "${old_notify:-yes}" "${old_backup:-yes}" "${old_dry:-no}"
+  write_config "$BACKUP_STORAGE" "$NOTIFY" "$BACKUP" "$DRY_RUN" || return 1
 
   # Point any existing cron entry at the worker, preserving the schedule.
   local entry old_sched
-  entry=$(crontab -l -u root 2>/dev/null | grep -E "${LOCAL_SCRIPT}|${WRAPPER_SCRIPT}" | head -1 || true)
+  entry=$(get_cron_entry)
   if [ -n "$entry" ]; then
     old_sched=$(echo "$entry" | awk '{print $1,$2,$3,$4,$5}')
-    remove_cron || true
-    (crontab -l -u root 2>/dev/null || true; echo "${old_sched} ${LOCAL_SCRIPT} >>${LOG_FILE} 2>&1") | crontab -u root -
+    replace_cron_entry "${old_sched} ${LOCAL_SCRIPT} >>${LOG_FILE} 2>&1" || return 1
     msg_ok "Cron entry updated to invoke ${LOCAL_SCRIPT} directly (schedule preserved)."
   fi
 
@@ -445,46 +602,98 @@ migrate_legacy_config() {
 }
 
 
-container_is_selected() {
-  local cid="$1" selected_ids=",${2:-},"
-  [[ "$selected_ids" == *",${cid},"* ]]
-}
-
-apply_container_defaults() {
-  local current_ids="${1:-}" index cid
-  [ -n "$current_ids" ] || return 0
-
-  for ((index=0; index<${#MENU_ITEMS[@]}; index+=3)); do
-    cid="${MENU_ITEMS[$index]}"
-    if container_is_selected "$cid" "$current_ids"; then
-      MENU_ITEMS[index + 2]="ON"
-    fi
-  done
+# ── Selection dialogs ───────────────────────────────────────────────────────
+preview_selection() {
+  local mode=$1 includes=$2 excludes=$3
+  if ! discover_local_lxcs; then
+    SELECTION_PREVIEW="Unavailable: $INVENTORY_ERROR"
+    return 1
+  fi
+  select_local_lxcs "$mode" "$includes" "$excludes"
+  local selected
+  selected=$(join_ids "${SELECTED_IDS[@]}")
+  SELECTION_PREVIEW="Selected now (${#SELECTED_IDS[@]}): ${selected:-none}"
+  if [ "${#MISSING_IDS[@]}" -gt 0 ]; then
+    SELECTION_PREVIEW+=$'\n'"Saved IDs not local: $(join_ids "${MISSING_IDS[@]}")"
+  fi
+  if [ "${#ELIGIBILITY_ERRORS[@]}" -gt 0 ]; then
+    SELECTION_PREVIEW+=$'\n'"Incomplete preview, config lookup failed: $(join_ids "${ELIGIBILITY_ERRORS[@]}")"
+  fi
 }
 
 select_containers() {
-  local title="$1" prompt="$2" current_ids="${3:-}" choice
-
-  if ! discover_containers || [ ${#MENU_ITEMS[@]} -eq 0 ]; then
-    whiptail --backtitle "Community Apps Update" --title "No Containers Found" \
-      --msgbox "No LXC containers with community-script tags found.\n\nTags checked: ${TAGS//\|/, }\n\nMake sure your containers are tagged with 'community-script'\nor 'proxmox-helper-scripts' in their Proxmox config." 12 65
-    return 1
+  local mode current choice id label state selected
+  local -a menu=() saved_ids choices
+  local -A offered=()
+  mode=$(whiptail --backtitle "Community Apps Update" --title "Container Selection Mode" \
+    --default-item "${CONTAINER_MODE:-include}" \
+    --menu "Choose which local LXCs to update. Changing mode clears inactive lists." 14 72 3 \
+    include "Include: Update only checked IDs" \
+    exclude "Exclude: Automatically enroll tagged LXCs except checked IDs" \
+    all "All: Automatically enroll all tagged LXCs" \
+    3>&1 1>&2 2>&3) || return 1
+  case "$mode" in
+    include) current=${CONTAINERS:-} ;;
+    exclude) current=${EXCLUDE_CONTAINERS:-} ;;
+    all) current='' ;;
+    *) return 1 ;;
+  esac
+  if [ "$mode" != all ]; then
+    if ! discover_local_lxcs; then
+      whiptail --title "Container inventory" --msgbox "$INVENTORY_ERROR" 9 65 || true
+      return 1
+    fi
+    # Display persisted IDs first, in saved order. Missing IDs remain checked
+    # unless deliberately unchecked. New choices follow in numeric order.
+    IFS=, read -ra saved_ids <<<"$current"
+    for id in "${saved_ids[@]}" "${LOCAL_LXC_IDS[@]}"; do
+      case "$id" in ''|*[!0-9]*) continue ;; esac
+      state=OFF
+      [[ ! ${offered[$id]+set} ]] || continue
+      if list_has_id "$current" "$id"; then state=ON; fi
+      label=${LXC_LABELS[$id]:-Missing or on another node}
+      menu+=("$id" "$label" "$state")
+      offered[$id]=1
+    done
+    if [ "${#menu[@]}" -eq 0 ] && [ "$mode" = include ]; then
+      whiptail --title "Container Selection" --msgbox "No local LXCs found." 8 55 || true
+      return 1
+    fi
+    current=''
+    if [ "${#menu[@]}" -gt 0 ]; then
+      if [ "$mode" = include ]; then
+        label="Select the LXCs to update. Include mode does not filter by tag."
+      else
+        label="Select the LXCs NOT to update. An empty list excludes none."
+      fi
+      choice=$(whiptail --title "Container Selection" --checklist "$label" 20 75 12 \
+        "${menu[@]}" 3>&1 1>&2 2>&3) || return 1
+      selected=$(normalize_container_list "${choice//\"/}")
+      IFS=, read -ra choices <<<"$selected"
+      for id in "${choices[@]}"; do
+        [[ ${offered[$id]+set} ]] || return 1
+      done
+      current=$selected
+    fi
   fi
 
-  apply_container_defaults "$current_ids"
-
-  choice=$(whiptail --backtitle "Community Apps Update" --title "$title" \
-    --checklist "$prompt\n(Use SPACE to select, TAB to switch, ENTER to confirm)" \
-    20 75 12 \
-    "${MENU_ITEMS[@]}" \
-    3>&1 1>&2 2>&3 | tr -d '"') || return 1
-
-  if [ -z "$choice" ]; then
-    msg_info "No containers selected. Aborting."
+  local includes='' excludes='' explanation
+  case "$mode" in
+    include) includes=$current; explanation="Only the configured IDs are considered." ;;
+    exclude) excludes=$current; explanation="New or migrated-in eligible tagged LXCs will automatically be enrolled unless excluded." ;;
+    all) explanation="All eligible tagged LXCs, including future containers, will automatically be enrolled." ;;
+  esac
+  if ! validate_selection "$mode" "$includes" "$excludes" >/dev/null; then
+    whiptail --title "Container Selection" --msgbox "Include mode requires at least one ID." 8 65 || true
     return 1
   fi
-
-  echo "$choice" | tr '[:space:]' ',' | sed -E 's/,+/,/g; s/^,//; s/,$//'
+  if ! preview_selection "$mode" "$includes" "$excludes"; then
+    whiptail --title "Container Selection Preview" --msgbox "$SELECTION_PREVIEW" 9 70 || true
+    return 1
+  fi
+  whiptail --title "Container Selection Preview" --defaultno --scrolltext --yesno \
+    "Mode: $mode\n$explanation\n\n$SELECTION_PREVIEW\n\nUse this selection?" 18 76 || return 1
+  CONTAINER_MODE=$mode CONTAINERS=$includes EXCLUDE_CONTAINERS=$excludes
 }
 
 ask_change_setting() {
@@ -493,7 +702,7 @@ ask_change_setting() {
     --menu "${setting}\n\nCurrent: ${current}\n\nKeep the current value or change it?" 13 72 2 \
     "keep"   "Keep current value" \
     "change" "Change this setting" \
-    3>&1 1>&2 2>&3) || return 1
+    3>&1 1>&2 2>&3) || return 2
 
   [ "$choice" = "change" ]
 }
@@ -501,21 +710,16 @@ ask_change_setting() {
 prompt_yes_no_value() {
   local title="$1" message="$2" current="${3:-yes}"
 
-  if [ "$current" = "yes" ]; then
-    if whiptail --backtitle "Community Apps Update" --title "$title" \
-      --yesno "$message" 10 65; then
-      PROMPT_YES_NO_VALUE="yes"
-    else
-      PROMPT_YES_NO_VALUE="no"
-    fi
-  else
-    if whiptail --backtitle "Community Apps Update" --title "$title" \
-      --defaultno --yesno "$message" 10 65; then
-      PROMPT_YES_NO_VALUE="yes"
-    else
-      PROMPT_YES_NO_VALUE="no"
-    fi
-  fi
+  local answer=0
+  local -a opts=()
+  [ "$current" = yes ] || opts+=(--defaultno)
+  whiptail --backtitle "Community Apps Update" --title "$title" \
+    "${opts[@]}" --yesno "$message" 10 65 || answer=$?
+  case "$answer" in
+    0) PROMPT_YES_NO_VALUE=yes ;;
+    1) PROMPT_YES_NO_VALUE=no ;;
+    *) return 1 ;;
+  esac
 }
 
 configure_backup_flow() {
@@ -544,19 +748,23 @@ edit_config() {
   # Edit the installed configuration without reinstalling.
   # Each setting can be kept as-is or changed, so users only touch the pieces
   # that actually need changing.
-  if [ ! -f "$CONFIG_FILE" ]; then
+  local legacy=no
+  if [ ! -f "$CONFIG_FILE" ] && [ -f "$OLD_CONFIG_FILE" ]; then legacy=yes; fi
+  if [ ! -f "$CONFIG_FILE" ] && [ "$legacy" = no ]; then
     whiptail --backtitle "Community Apps Update" --title "Edit Config" \
       --msgbox "No config file found.\n\nRun 'Install' first to create one." 8 60
     return
   fi
 
+  local CONTAINER_MODE CONTAINERS EXCLUDE_CONTAINERS CONFIG_LOAD_ERROR
+  local BACKUP_STORAGE BACKUP NOTIFY DRY_RUN AUTO_REBOOT UPSTREAM_REFRESH ALLOW_CACHED_UPSTREAM HEALTHCHECK_URL
+  local SELECTION_PREVIEW
   read_config || {
     whiptail --backtitle "Community Apps Update" --title "Edit Config" \
       --msgbox "Failed to read config file: ${CONFIG_FILE}" 8 70
     return
   }
 
-  local ct_ids="${CONTAINER_IDS:-}"
   local storage="${BACKUP_STORAGE:-}"
   local backup="${BACKUP:-yes}"
   local notify="${NOTIFY:-yes}"
@@ -566,13 +774,13 @@ edit_config() {
   local cur_min cur_hour cur_day cur_month cur_dow
   read -r cur_min cur_hour cur_day cur_month cur_dow <<< "$(get_schedule)"
 
-  # ── Edit: Containers ──────────────────────────────────────────────────────
-  if ask_change_setting "Edit Config — Containers" "LXC containers to update" "$ct_ids"; then
-    local new_ct_ids
-    msg_info "Scanning for community-script containers..."
-    new_ct_ids=$(select_containers "Edit Config — Containers" \
-      "Current: ${ct_ids}\n\nSelect LXC containers to update:" "$ct_ids") || return
-    ct_ids="$new_ct_ids"
+  local selection_changed=no schedule_changed=no
+  # Canceling any edit prompt aborts before config/wrapper/cron changes.
+  if ask_change_setting "Edit Config — Containers" "LXC selection" "$CONTAINER_MODE: ${CONTAINERS:-${EXCLUDE_CONTAINERS:-none}}"; then
+    select_containers || return 0
+    selection_changed=yes
+  elif [ "$?" -eq 2 ]; then
+    return 0
   fi
 
   # ── Edit: Backups + Storage ───────────────────────────────────────────────
@@ -585,6 +793,8 @@ edit_config() {
     fi
     backup="$BACKUP_FLOW_BACKUP"
     storage="$BACKUP_FLOW_STORAGE"
+  elif [ "$?" -eq 2 ]; then
+    return 0
   fi
 
   # ── Edit: Schedule ────────────────────────────────────────────────────────
@@ -592,13 +802,14 @@ edit_config() {
   current_schedule_desc=$(cron_to_human "$cur_min" "$cur_hour" "$cur_day" "$cur_month" "$cur_dow" 2>/dev/null || echo "${cur_min} ${cur_hour} ${cur_day} ${cur_month} ${cur_dow}")
 
   if ask_change_setting "Edit Config — Schedule" "Cron schedule" "$current_schedule_desc"; then
+    schedule_changed=yes
     local new_freq new_hour new_dow new_day
     new_freq=$(whiptail --backtitle "Community Apps Update" --title "Edit Config — Frequency" \
       --menu "Current schedule: ${current_schedule_desc}\n\nHow often should updates run?" 14 60 3 \
       "daily"   "Every day" \
       "weekly"  "Once a week" \
       "monthly" "Once a month" \
-      3>&1 1>&2 2>&3) || return
+      3>&1 1>&2 2>&3) || return 0
 
     new_hour=""
     case "$new_freq" in
@@ -610,7 +821,7 @@ edit_config() {
           "10" "10:00" "11" "11:00" "12" "12:00" "13" "13:00" "14" "14:00" \
           "15" "15:00" "16" "16:00" "17" "17:00" "18" "18:00" "19" "19:00" \
           "20" "20:00" "21" "21:00" "22" "22:00" "23" "23:00" \
-          3>&1 1>&2 2>&3) || return
+          3>&1 1>&2 2>&3) || return 0
         cur_min=0; cur_hour="$new_hour"; cur_day="*"; cur_month="*"; cur_dow="*"
         ;;
       weekly)
@@ -618,7 +829,7 @@ edit_config() {
           --menu "Select day of week:" 15 50 8 \
           "0" "Sunday" "1" "Monday" "2" "Tuesday" "3" "Wednesday" \
           "4" "Thursday" "5" "Friday" "6" "Saturday" \
-          3>&1 1>&2 2>&3) || return
+          3>&1 1>&2 2>&3) || return 0
         new_hour=$(whiptail --backtitle "Community Apps Update" --title "Edit Config — Hour" \
           --menu "Select hour:" 15 50 8 \
           "0" "00:00" "1" "01:00" "2" "02:00" "3" "03:00" "4" "04:00" \
@@ -626,7 +837,7 @@ edit_config() {
           "10" "10:00" "11" "11:00" "12" "12:00" "13" "13:00" "14" "14:00" \
           "15" "15:00" "16" "16:00" "17" "17:00" "18" "18:00" "19" "19:00" \
           "20" "20:00" "21" "21:00" "22" "22:00" "23" "23:00" \
-          3>&1 1>&2 2>&3) || return
+          3>&1 1>&2 2>&3) || return 0
         cur_min=0; cur_hour="$new_hour"; cur_day="*"; cur_month="*"; cur_dow="$new_dow"
         ;;
       monthly)
@@ -638,7 +849,7 @@ edit_config() {
           "16" "16th" "17" "17th" "18" "18th" "19" "19th" "20" "20th" \
           "21" "21st" "22" "22nd" "23" "23rd" "24" "24th" \
           "25" "25th" "26" "26th" "27" "27th" "28" "28th" \
-          3>&1 1>&2 2>&3) || return
+          3>&1 1>&2 2>&3) || return 0
         new_hour=$(whiptail --backtitle "Community Apps Update" --title "Edit Config — Hour" \
           --menu "Select hour:" 15 50 8 \
           "0" "00:00" "1" "01:00" "2" "02:00" "3" "03:00" "4" "04:00" \
@@ -646,52 +857,74 @@ edit_config() {
           "10" "10:00" "11" "11:00" "12" "12:00" "13" "13:00" "14" "14:00" \
           "15" "15:00" "16" "16:00" "17" "17:00" "18" "18:00" "19" "19:00" \
           "20" "20:00" "21" "21:00" "22" "22:00" "23" "23:00" \
-          3>&1 1>&2 2>&3) || return
+          3>&1 1>&2 2>&3) || return 0
         cur_min=0; cur_hour="$new_hour"; cur_day="$new_day"; cur_month="*"; cur_dow="*"
         ;;
     esac
+  elif [ "$?" -eq 2 ]; then
+    return 0
   fi
 
   # ── Edit: Notifications ──────────────────────────────────────────────────
   if ask_change_setting "Edit Config — Notifications" "Notifications" "$notify"; then
-    prompt_yes_no_value "Edit Config — Notifications" "Enable notifications?" "$notify" || return
+    prompt_yes_no_value "Edit Config — Notifications" "Enable notifications?" "$notify" || return 0
     notify="$PROMPT_YES_NO_VALUE"
+  elif [ "$?" -eq 2 ]; then
+    return 0
   fi
 
   # ── Edit: Dry-run ─────────────────────────────────────────────────────────
   if ask_change_setting "Edit Config — Mode" "Dry-run mode" "$dry"; then
-    prompt_yes_no_value "Edit Config — Mode" "Enable dry-run mode?\n\nChecks for updates without applying them." "$dry" || return
+    prompt_yes_no_value "Edit Config — Mode" "Enable dry-run mode?\n\nChecks for updates without applying them. Stopped containers may start." "$dry" || return 0
     dry="$PROMPT_YES_NO_VALUE"
+  elif [ "$?" -eq 2 ]; then
+    return 0
   fi
 
   # ── Review ───────────────────────────────────────────────────────────────
   local schedule_desc review_storage
   schedule_desc=$(cron_to_human "$cur_min" "$cur_hour" "$cur_day" "$cur_month" "$cur_dow" 2>/dev/null || echo "${cur_min} ${cur_hour} ${cur_day} ${cur_month} ${cur_dow}")
   review_storage="${storage:-not used}"
+  preview_selection "$CONTAINER_MODE" "$CONTAINERS" "$EXCLUDE_CONTAINERS" || true
+  local cron_note=""
+  if [ "$selection_changed" = yes ] || [ "$legacy" = yes ]; then
+    cron_note="Existing updater cron entries will be replaced by a config-driven entry."
+  elif [ "$schedule_changed" = yes ]; then
+    cron_note="Cron timing will change; existing worker arguments will be retained."
+  else
+    cron_note="Existing cron entry is unchanged, including any positional override."
+  fi
 
   if ! whiptail --backtitle "Community Apps Update" --title "Edit Config — Review" \
-    --yesno "Review your changes:
+    --defaultno --scrolltext --yesno "Review your changes:
 
-  Containers:      ${ct_ids}
+  Selection mode:  ${CONTAINER_MODE}
+  Included:        ${CONTAINERS:-none}
+  Excluded:        ${EXCLUDE_CONTAINERS:-none}
+  ${SELECTION_PREVIEW}
+  ${cron_note}
   Backups:         ${backup}
   Backup Storage:  ${review_storage}
   Schedule:        ${schedule_desc}
   Notifications:   ${notify}
   Dry-run:         ${dry}
 
-Apply changes?" 16 65; then
+Apply changes?" 22 76; then
     msg_info "Edit cancelled."
     return
   fi
 
   # ── Write config + wrapper + update crontab ──────────────────────────────
-  write_config "$cur_min" "$cur_hour" "$cur_day" "$cur_month" "$cur_dow" \
-    "$ct_ids" "$storage" "$notify" "$backup" "$dry"
+  write_config "$storage" "$notify" "$backup" "$dry"
 
-  remove_cron || true
-  local cron_entry
-  cron_entry="${cur_min} ${cur_hour} ${cur_day} ${cur_month} ${cur_dow} ${LOCAL_SCRIPT} >>${LOG_FILE} 2>&1"
-  (crontab -l -u root 2>/dev/null || true; echo "$cron_entry") | crontab -u root -
+  if [ "$selection_changed" = yes ] || [ "$legacy" = yes ]; then
+    replace_cron_entry "${cur_min} ${cur_hour} ${cur_day} ${cur_month} ${cur_dow} ${LOCAL_SCRIPT} >>${LOG_FILE} 2>&1"
+  elif [ "$schedule_changed" = yes ]; then
+    local entry command
+    entry=$(get_cron_entry)
+    command=$(awk '{ sub(/^[[:space:]]*([^[:space:]]+[[:space:]]+){5}/, ""); print }' <<<"$entry")
+    replace_cron_entry "${cur_min} ${cur_hour} ${cur_day} ${cur_month} ${cur_dow} ${command:-${LOCAL_SCRIPT} >>${LOG_FILE} 2>&1}"
+  fi
 
   msg_ok "Configuration updated."
   msg_ok "Schedule: ${schedule_desc}"
@@ -742,7 +975,7 @@ show_status() {
 
   if crontab -l -u root 2>/dev/null | grep -qE "${LOCAL_SCRIPT}|${WRAPPER_SCRIPT}"; then
     local entry cron_fields schedule_desc
-    entry=$(crontab -l -u root 2>/dev/null | grep -E "${LOCAL_SCRIPT}|${WRAPPER_SCRIPT}" | head -1 || true)
+    entry=$(get_cron_entry)
     cron_fields=$(echo "$entry" | awk '{print $1,$2,$3,$4,$5}')
     schedule_desc=$(cron_to_human "$cron_fields" 2>/dev/null || echo "$cron_fields")
     msg_ok "Cron active: ${schedule_desc}"
@@ -751,33 +984,9 @@ show_status() {
     msg_error "Cron not configured"
   fi
 
-  # ── Last run status (I3 integration) ─────────────────────────────────────
-  local status_file="/var/log/update-community-apps-last-status"
-  if [ -f "$status_file" ]; then
-    local exit_code timestamp containers errors invocation_result invocation_reason invocation_timestamp
-    invocation_result=$(grep '^last_invocation_result=' "$status_file" 2>/dev/null | cut -d= -f2-)
-    invocation_reason=$(grep '^last_invocation_reason=' "$status_file" 2>/dev/null | cut -d= -f2-)
-    invocation_timestamp=$(grep '^last_invocation_timestamp=' "$status_file" 2>/dev/null | cut -d= -f2-)
-    exit_code=$(grep '^exit_code=' "$status_file" 2>/dev/null | cut -d= -f2)
-    timestamp=$(grep '^timestamp=' "$status_file" 2>/dev/null | cut -d= -f2-)
-    containers=$(grep '^containers=' "$status_file" 2>/dev/null | cut -d= -f2)
-    errors=$(grep '^errors_count=' "$status_file" 2>/dev/null | cut -d= -f2)
-
-    if [ "$invocation_result" = "skipped" ]; then
-      echo -e "  ${YELLOW}Last invocation: skipped (${invocation_reason:-unknown})${NC}"
-      [ -n "$invocation_timestamp" ] && echo -e "      When: ${invocation_timestamp}"
-    fi
-
-    if [ -n "$exit_code" ]; then
-      if [ "$exit_code" = "0" ]; then
-        echo -e "  ${GREEN}Last completed run: ✅ SUCCESS${NC}"
-      else
-        echo -e "  ${RED}Last completed run: ❌ FAILED (exit ${exit_code})${NC}"
-      fi
-      [ -n "$timestamp" ] && echo -e "      When: ${timestamp}"
-      [ -n "$containers" ] && echo -e "      Containers: ${containers}"
-      [ -n "${errors:-}" ] && [ "$errors" -gt 0 ] && echo -e "      ${YELLOW}Errors: ${errors} container(s)${NC}"
-    fi
+  if [ -f "$LOCAL_SCRIPT" ]; then
+    echo ""
+    bash "$LOCAL_SCRIPT" --status || msg_error "Worker status unavailable."
   fi
 
   if [ -f "$LOG_FILE" ]; then
@@ -788,23 +997,6 @@ show_status() {
     echo -e "  ${BLUE}[Info]${NC}  Log: (no runs yet)"
   fi
 
-  # ── Upstream cache status ────────────────────────────────────────────────
-  echo ""
-  echo -e "  ${YELLOW}─── Upstream Cache ──────────────────────────────────────────${NC}"
-  local cache_file="/usr/local/lib/update-community-apps/update-apps.sh"
-  local cache_meta="/usr/local/lib/update-community-apps/update-apps.meta"
-  if [ -f "$cache_file" ]; then
-    local cache_hash cache_age cache_src
-    cache_hash=$(sha256sum "$cache_file" | awk '{print $1}')
-    cache_src=$(grep -E '^source_url=' "$cache_meta" 2>/dev/null | cut -d= -f2-)
-    cache_age=$(grep -E '^refreshed_at=' "$cache_meta" 2>/dev/null | cut -d= -f2-)
-    echo -e "  ${GREEN}Present:${NC} yes"
-    echo -e "      Source: ${cache_src:-unknown}"
-    echo -e "      SHA256: ${cache_hash}"
-    echo -e "      Last refreshed: ${cache_age:-unknown}"
-  else
-    echo -e "  ${YELLOW}Present:${NC} no (will be created on first run)"
-  fi
   echo ""
   read -rp "Press Enter to continue..."
 }
@@ -840,20 +1032,6 @@ view_config() {
   read -rp "Press Enter to continue..."
 }
 
-# ── Extract args from crontab entry ───────────────────────────────────────────
-get_cron_args() {
-  # Returns container IDs and backup storage from the cron entry.
-  # Splits on double quotes: cron line has "...script.sh" "101,102" "storage" ...
-  local entry
-  entry=$(crontab -l -u root 2>/dev/null | grep -E "${LOCAL_SCRIPT}|${WRAPPER_SCRIPT}" | head -1 || true)
-  if [ -z "$entry" ]; then
-    return 1
-  fi
-  CRON_CT_IDS=$(echo "$entry" | cut -d'"' -f2)
-  CRON_STORAGE=$(echo "$entry" | cut -d'"' -f4)
-  [ -n "$CRON_CT_IDS" ] && [ -n "$CRON_STORAGE" ]
-}
-
 # ── Refresh upstream cache ──────────────────────────────────────────────────
 refresh_upstream_cache() {
   if [ ! -f "$LOCAL_SCRIPT" ]; then
@@ -878,13 +1056,15 @@ run_now() {
     read -rp "Press Enter to continue..."
     return
   fi
-  migrate_legacy_config
+  migrate_legacy_config || return 0
   clear
   msg_info "Running update script now..."
   echo ""
-  bash "$LOCAL_SCRIPT" 2>&1 | tee -a "$LOG_FILE"
-  echo ""
-  msg_ok "Run completed. Log appended to ${LOG_FILE}"
+  if bash "$LOCAL_SCRIPT" 2>&1 | tee -a "$LOG_FILE"; then
+    msg_ok "Run completed. Log appended to ${LOG_FILE}"
+  else
+    msg_error "Run failed. See ${LOG_FILE}"
+  fi
   echo ""
   read -rp "Press Enter to continue..."
 }
@@ -896,13 +1076,15 @@ dry_run() {
     read -rp "Press Enter to continue..."
     return
   fi
-  migrate_legacy_config
+  migrate_legacy_config || return 0
   clear
-  msg_info "Running dry-run (check only — no changes)..."
+  msg_info "Running upstream dry-run (no app update or backup; containers may start)..."
   echo ""
-  bash "$LOCAL_SCRIPT" --dry-run 2>&1 | tee -a "$LOG_FILE"
-  echo ""
-  msg_ok "Dry-run completed. Log appended to ${LOG_FILE}"
+  if bash "$LOCAL_SCRIPT" --dry-run 2>&1 | tee -a "$LOG_FILE"; then
+    msg_ok "Dry-run completed. Log appended to ${LOG_FILE}"
+  else
+    msg_error "Dry-run failed. See ${LOG_FILE}"
+  fi
   echo ""
   read -rp "Press Enter to continue..."
 }
@@ -922,8 +1104,8 @@ remove_all() {
     return
   fi
 
-  if crontab -l -u root 2>/dev/null | grep -qE "${LOCAL_SCRIPT}|${WRAPPER_SCRIPT}"; then
-    (crontab -l -u root 2>/dev/null | grep -vE "${LOCAL_SCRIPT}|${WRAPPER_SCRIPT}") | crontab -u root -
+  if [ -n "$(get_cron_entry)" ]; then
+    replace_cron_entry ""
     msg_ok "Removed cron schedule"
   fi
   if [ -f "$LOCAL_SCRIPT" ]; then
@@ -1049,26 +1231,12 @@ update_script() {
   fi
   rm -f "$logrotate_tmp"
 
-  # ── Regenerate: Wrapper script ──────────────────────────────────────────
-  # Re-run write_config with values from the existing config file to pick up
-  # any config-template changes without altering user settings.
-  if [ -f "$CONFIG_FILE" ] || [ -f "$OLD_CONFIG_FILE" ]; then
-    msg_info "Regenerating wrapper script..."
-    if ! read_config; then
-      msg_error "Failed to read config; wrapper not regenerated."
-      read -rp "Press Enter to continue..."
-      return
-    fi
-    local sched regen_min regen_hour regen_day regen_month regen_dow
-    sched=$(get_schedule)
-    read -r regen_min regen_hour regen_day regen_month regen_dow <<< "$sched"
-    write_config "$regen_min" "$regen_hour" "$regen_day" "$regen_month" "$regen_dow" \
-      "${CONTAINER_IDS:-}" \
-      "${BACKUP_STORAGE:-}" \
-      "${NOTIFY:-yes}" \
-      "${BACKUP:-yes}" \
-      "${DRY_RUN:-no}"
-    msg_ok "Regenerated ${WRAPPER_SCRIPT}"
+  migrate_legacy_config || return 0
+  # The wrapper only delegates. Do not rewrite the authoritative config on
+  # self-update; this also preserves comments and fields from newer releases.
+  if [ -f "$CONFIG_FILE" ]; then
+    write_wrapper
+    msg_ok "Regenerated ${WRAPPER_SCRIPT} (configuration unchanged)"
   fi
 
   echo ""
@@ -1077,9 +1245,18 @@ update_script() {
 
 # ── Install & Configure ──────────────────────────────────────────────────────
 install_and_configure() {
-  # ── Step 1: Discover containers ──────────────────────────────────────────
-  msg_info "Scanning for community-script containers..."
-  CONTAINER_IDS=$(select_containers "Select Containers" "Select LXC containers to update:" "") || return
+  local CONTAINER_MODE=include CONTAINERS='' EXCLUDE_CONTAINERS='' CONFIG_LOAD_ERROR
+  local BACKUP_STORAGE='' BACKUP=yes NOTIFY=yes DRY_RUN=no AUTO_REBOOT=yes
+  local UPSTREAM_REFRESH=yes ALLOW_CACHED_UPSTREAM=yes HEALTHCHECK_URL=''
+  local SELECTION_PREVIEW
+  # Reinstalling over retained settings must not silently reset them.
+  local retained=no
+  if [ -f "$CONFIG_FILE" ] || [ -f "$OLD_CONFIG_FILE" ]; then
+    read_config || return 0
+    if [ -f "$LOCAL_SCRIPT" ]; then edit_config; return; fi
+    retained=yes
+  fi
+  select_containers || return 0
 
   # ── Step 2: Schedule — Frequency ─────────────────────────────────────────
   FREQ=$(whiptail --backtitle "Community Apps Update" --title "Schedule — Frequency" \
@@ -1087,7 +1264,7 @@ install_and_configure() {
     "daily"   "Every day" \
     "weekly"  "Once a week" \
     "monthly" "Once a month" \
-    3>&1 1>&2 2>&3)
+    3>&1 1>&2 2>&3) || return 0
 
   [ -z "$FREQ" ] && { msg_info "Aborted."; return; }
 
@@ -1123,7 +1300,7 @@ install_and_configure() {
         "21" "21:00" \
         "22" "22:00" \
         "23" "23:00" \
-        3>&1 1>&2 2>&3)
+        3>&1 1>&2 2>&3) || return 0
       [ -z "$HOUR" ] && { msg_info "Aborted."; return; }
       ;;
 
@@ -1137,7 +1314,7 @@ install_and_configure() {
         "4" "Thursday" \
         "5" "Friday" \
         "6" "Saturday" \
-        3>&1 1>&2 2>&3)
+        3>&1 1>&2 2>&3) || return 0
       [ -z "$DOW" ] && { msg_info "Aborted."; return; }
 
       HOUR=$(whiptail --backtitle "Community Apps Update" --title "Schedule — Hour" \
@@ -1166,7 +1343,7 @@ install_and_configure() {
         "21" "21:00" \
         "22" "22:00" \
         "23" "23:00" \
-        3>&1 1>&2 2>&3)
+        3>&1 1>&2 2>&3) || return 0
       [ -z "$HOUR" ] && { msg_info "Aborted."; return; }
       ;;
 
@@ -1201,7 +1378,7 @@ install_and_configure() {
         "26" "26th" \
         "27" "27th" \
         "28" "28th" \
-        3>&1 1>&2 2>&3)
+        3>&1 1>&2 2>&3) || return 0
       [ -z "$DAY" ] && { msg_info "Aborted."; return; }
 
       HOUR=$(whiptail --backtitle "Community Apps Update" --title "Schedule — Hour" \
@@ -1230,34 +1407,19 @@ install_and_configure() {
         "21" "21:00" \
         "22" "22:00" \
         "23" "23:00" \
-        3>&1 1>&2 2>&3)
+        3>&1 1>&2 2>&3) || return 0
       [ -z "$HOUR" ] && { msg_info "Aborted."; return; }
       ;;
   esac
 
 # ── Step 5: Notifications ────────────────────────────────────────────────
-  if whiptail --backtitle "Community Apps Update" --title "Notifications" \
-    --yesno "Enable notifications?\n\nSends the summary table to your configured\nnotification endpoint on completion." 10 60; then
-    NOTIFY="yes"
-  else
-    NOTIFY="no"
-  fi
-
-  # ── Step 5b: Backups + Storage ────────────────────────────────────────────
-  # configure_backup_flow drives whiptail dialogs. Do not capture or redirect
-  # its stdout; Proxmox's shell console may send dialog paint bytes there.
-  if ! configure_backup_flow "Install" "yes"; then
-    return
-  fi
-  BACKUP="$BACKUP_FLOW_BACKUP"
-  BACKUP_STORAGE="$BACKUP_FLOW_STORAGE"
-
-  # ── Step 6: Dry-run mode ─────────────────────────────────────────────────
-  if whiptail --backtitle "Community Apps Update" --title "Mode" \
-    --yesno --defaultno "Enable dry-run mode?\n\nChecks for updates without applying them.\n(Recommended: 'No' for normal operation)" 10 65; then
-    DRY_RUN="yes"
-  else
-    DRY_RUN="no"
+  if [ "$retained" = no ]; then
+    prompt_yes_no_value "Notifications" "Enable update notifications?" yes || return 0
+    NOTIFY=$PROMPT_YES_NO_VALUE
+    configure_backup_flow "Install" yes || return 0
+    BACKUP=$BACKUP_FLOW_BACKUP BACKUP_STORAGE=$BACKUP_FLOW_STORAGE
+    prompt_yes_no_value "Dry-run" "Check for updates instead of applying them? Stopped containers may start." no || return 0
+    DRY_RUN=$PROMPT_YES_NO_VALUE
   fi
 
   # ── Step 7: Review & Confirm ─────────────────────────────────────────────
@@ -1280,9 +1442,13 @@ install_and_configure() {
       ;;
   esac
 
+  preview_selection "$CONTAINER_MODE" "$CONTAINERS" "$EXCLUDE_CONTAINERS" || true
   whiptail --backtitle "Community Apps Update" --title "Review Configuration" \
-    --yesno "Please review your configuration:\n\n\
-  Containers:     ${CONTAINER_IDS}\n\
+    --defaultno --scrolltext --yesno "Please review your configuration:\n\n\
+  Mode:            ${CONTAINER_MODE}\n\
+  Included:        ${CONTAINERS:-none}\n\
+  Excluded:        ${EXCLUDE_CONTAINERS:-none}\n\
+  ${SELECTION_PREVIEW}\n\
   Backups:         ${BACKUP}\n\
   Backup Storage:  ${BACKUP_STORAGE:-not used}\n\
   Schedule:        ${schedule_desc}\n\
@@ -1291,7 +1457,7 @@ install_and_configure() {
 \n\
   Install to:      ${LOCAL_SCRIPT}\n\
   Log file:        ${LOG_FILE}\n\
-\nProceed with installation?" 19 65 || {
+\nProceed with installation?" 23 76 || {
     msg_info "Installation cancelled."
     return
   }
@@ -1319,28 +1485,14 @@ install_and_configure() {
     weekly)  cron_day="*";   cron_month="*"; cron_dow="$DOW" ;;
     monthly) cron_day="$DAY"; cron_month="*"; cron_dow="*" ;;
   esac
-  write_config "$cron_min" "$cron_hour" "$cron_day" "$cron_month" "$cron_dow"     "$CONTAINER_IDS" "$BACKUP_STORAGE" "$NOTIFY" "$BACKUP" "$DRY_RUN"
+  write_config "$BACKUP_STORAGE" "$NOTIFY" "$BACKUP" "$DRY_RUN"
   msg_ok "Wrote config to ${CONFIG_FILE}"
 
-  write_logrotate_config 28 4
-  msg_ok "Installed logrotate config to ${LOGROTATE_FILE}"
-
-  # ── Step 9: Add crontab ──────────────────────────────────────────────────
-  remove_cron || true  # remove any existing entry first (ok if none)
-
-  # Map frequency to cron fields
-  local cron_min cron_hour cron_day cron_month cron_dow
-  case "$FREQ" in
-    daily)   cron_min="0"; cron_hour="$HOUR"; cron_day="*";   cron_month="*"; cron_dow="*" ;;
-    weekly)  cron_min="0"; cron_hour="$HOUR"; cron_day="*";   cron_month="*"; cron_dow="$DOW" ;;
-    monthly) cron_min="0"; cron_hour="$HOUR"; cron_day="$DAY"; cron_month="*"; cron_dow="*" ;;
-  esac
-
-  # Cron entry calls the worker directly, which reads the persistent config.
-  local cron_entry
-  cron_entry="${cron_min} ${cron_hour} ${cron_day} ${cron_month} ${cron_dow} ${LOCAL_SCRIPT} >>${LOG_FILE} 2>&1"
-
-  (crontab -l -u root 2>/dev/null || true; echo "$cron_entry") | crontab -u root -
+  if [ "$retained" = no ] || [ ! -f "$LOGROTATE_FILE" ]; then
+    write_logrotate_config 28 4
+    msg_ok "Installed logrotate config to ${LOGROTATE_FILE}"
+  fi
+  replace_cron_entry "${cron_min} ${cron_hour} ${cron_day} ${cron_month} ${cron_dow} ${LOCAL_SCRIPT} >>${LOG_FILE} 2>&1"
   msg_ok "Cron schedule added: ${schedule_desc}"
 
   echo ""
@@ -1355,7 +1507,7 @@ install_and_configure() {
   echo -e "  ${BLUE}Backups:${NC} ${BACKUP}"
   [ "$DRY_RUN" = "yes" ] && echo -e "  ${YELLOW}Mode:    DRY-RUN (no updates applied)${NC}"
   echo ""
-  echo -e "  Run manually: BACKUP=\"${BACKUP}\" ${LOCAL_SCRIPT} \"${CONTAINER_IDS}\" \"${BACKUP_STORAGE}\""
+  echo "  Run manually: ${LOCAL_SCRIPT}"
   echo ""
   read -rp "Press Enter to continue..."
 }
@@ -1418,5 +1570,4 @@ fi
 check_root
 check_whiptail
 check_deps
-migrate_legacy_config
 main_menu
