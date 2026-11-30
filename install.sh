@@ -621,16 +621,16 @@ persist_installation() (
   shift 5
   local stage i committed=0 published=0
   local -a destinations=() staged=() backups=()
-  # shellcheck disable=SC2317 # Called by the EXIT trap in this subshell.
-  recover_installation() {
-    local result=$? i dest previous
+  local result dest previous
+  trap '
+    result=$?
     if [ "$committed" -eq 0 ] && [ "$published" -gt 0 ]; then
       for ((i=published-1; i>=0; i--)); do
         dest=${destinations[i]} previous=${backups[i]}
         if [ -n "$previous" ]; then
           if ! mv -Tf -- "$previous" "$dest"; then
             msg_error "Rollback failed for $dest. Previous file retained at $previous."
-            backups[i]=''
+            backups[i]=""
           fi
         elif ! rm -f -- "$dest"; then
           msg_error "Rollback could not remove new file: $dest"
@@ -640,9 +640,8 @@ persist_installation() (
     for i in "${staged[@]}" "${backups[@]}"; do
       [ -z "$i" ] || rm -f -- "$i"
     done
-    return "$result"
-  }
-  trap recover_installation EXIT
+    exit "$result"
+  ' EXIT
   # Finish staging everything before publishing any live files.
   if [ -n "$candidate" ]; then stage_worker "$candidate" || return 1; fi
   stage_wrapper || return 1
