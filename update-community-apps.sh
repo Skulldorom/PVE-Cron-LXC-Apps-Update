@@ -23,7 +23,6 @@ PATH="${PATH:-}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export PATH
 
 CONFIG_FILE="${UPDATE_COMMUNITY_APPS_CONFIG_FILE:-/etc/update-community-apps.conf}"
-CONTAINERS=""
 BACKUP_STORAGE=""
 DRY_RUN=no
 NOTIFY="${NOTIFY:-yes}"
@@ -34,6 +33,7 @@ ALLOW_CACHED_UPSTREAM="${ALLOW_CACHED_UPSTREAM:-yes}"
 HEALTHCHECK_URL="${HEALTHCHECK_URL:-}"
 REFRESH_ONLY=no
 STATUS_ONLY=no
+PREVIEW_ONLY=no
 CLI_DRY_RUN=no
 CLI_HAS_CONTAINERS=no
 CLI_CONTAINERS=""
@@ -50,60 +50,247 @@ normalize_bool() {
   esac
 }
 
-normalize_container_list() {
-  echo "$1" | tr '[:space:]' ',' | sed -E 's/,+/,/g; s/^,//; s/,$//'
-}
-
 valid_storage() { [[ "$1" =~ ^[A-Za-z0-9_.:-]+$ ]]; }
 valid_url_or_empty() { [[ -z "$1" || "$1" =~ ^https?://[^[:space:]]+$ ]]; }
 
-load_config() {
-  [ -f "$CONFIG_FILE" ] || return 0
-  local line key value bool
+# BEGIN SHARED SELECTION (kept identical in the standalone installer and worker)
+normalize_container_list() {
+  local value=${1//[[:space:]]/,} id result='' seen=,
+  local -a ids
+  IFS=, read -ra ids <<<"$value"
+  for id in "${ids[@]}"; do
+    [ -n "$id" ] || continue
+    if [[ "$id" =~ ^[0-9]+$ ]]; then
+      id=${id#"${id%%[!0]*}"} # canonical decimal, never Bash octal arithmetic
+      id=${id:-0}
+    fi
+    [[ "$seen" == *",$id,"* ]] && continue
+    result+="${result:+,}$id"
+    seen+="$id,"
+  done
+  printf '%s\n' "$result"
+}
+
+list_has_id() { [[ ",$1," == *",$2,"* ]]; }
+valid_id_list() { [[ "$1" =~ ^[0-9]+(,[0-9]+)*$ ]]; }
+
+read_settings() {
+  local file=$1 line key value
+  local -A selection_keys=()
+  CONFIG_LOAD_ERROR=""
+  CONTAINER_MODE=include CONTAINERS='' EXCLUDE_CONTAINERS=''
+  [ -f "$file" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%%#*}"
-    line=$(echo "$line" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+    line=$(printf '%s\n' "$line" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
     [ -z "$line" ] && continue
-    [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || { CONFIG_LOAD_ERROR="Malformed config line: $line"; echo "[ERROR] $CONFIG_LOAD_ERROR" >&2; return 2; }
+    if [[ ! "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+      CONFIG_LOAD_ERROR="Malformed config line in $file (expected KEY=value)"
+      return 2
+    fi
     key="${line%%=*}"
-    value="${line#*=}"
-    value=$(echo "$value" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^"//; s/"$//')
+    value=$(printf '%s\n' "${line#*=}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^"//; s/"$//')
+    [ "$key" != CONTAINER_IDS ] || key=CONTAINERS
     case "$key" in
-      CONTAINERS|CONTAINER_IDS) CONTAINERS=$(normalize_container_list "$value") ;;
-      BACKUP|NOTIFY|AUTO_REBOOT|UPSTREAM_REFRESH|ALLOW_CACHED_UPSTREAM|DRY_RUN)
+      CONTAINERS)
+        # A spelling that means no IDs must not make stale input look like
+        # explicit opt-in to a dynamic mode.
+        if [[ "$value" == *,* && ! "$value" =~ [^,[:space:]] ]]; then
+          CONFIG_LOAD_ERROR="Invalid CONTAINERS: expected numeric IDs or an empty value"
+          return 2
+        fi
+        ;;
+      EXCLUDE_CONTAINERS)
+        # Unlike a legacy include list, punctuation-only input must not
+        # normalize to an empty exclusion list (which would enroll all LXCs).
+        if [[ ! "$value" =~ ^[[:space:]]*$ && ! "$value" =~ ^[[:space:]]*[0-9]+(([[:space:]]*,[[:space:]]*|[[:space:]]+)[0-9]+)*[[:space:]]*$ ]]; then
+          CONFIG_LOAD_ERROR="Invalid EXCLUDE_CONTAINERS: expected numeric IDs or an empty list"
+          return 2
+        fi
+        ;;
+    esac
+    case "$key" in
+      CONTAINERS|EXCLUDE_CONTAINERS) value=$(normalize_container_list "$value") ;;
+    esac
+    case "$key" in
+      CONTAINER_MODE|CONTAINERS|EXCLUDE_CONTAINERS)
+        if [[ ${selection_keys[$key]+set} && ${selection_keys[$key]} != "$value" ]]; then
+          CONFIG_LOAD_ERROR="Conflicting $key settings (CONTAINERS and CONTAINER_IDS are aliases)"
+          return 2
+        fi
+        selection_keys[$key]=$value
         printf -v "$key" '%s' "$value"
         ;;
-      BACKUP_STORAGE) BACKUP_STORAGE="$value" ;;
-      HEALTHCHECK_URL) HEALTHCHECK_URL="$value" ;;
+      BACKUP_STORAGE|BACKUP|NOTIFY|DRY_RUN|AUTO_REBOOT|UPSTREAM_REFRESH|ALLOW_CACHED_UPSTREAM|HEALTHCHECK_URL)
+        printf -v "$key" '%s' "$value"
+        ;;
     esac
-  done <"$CONFIG_FILE"
+  done <"$file" || { CONFIG_LOAD_ERROR="Cannot read config: $file"; return 2; }
+  return 0
 }
+
+validate_selection() {
+  local mode=$1 includes=$2 excludes=$3 allow_empty_include=${4:-no}
+  case "$mode" in
+    include)
+      if ! valid_id_list "$includes" && [[ -n "$includes" || "$allow_empty_include" != yes ]]; then
+        echo "Container IDs must be a comma-separated list of numeric IDs"; return 2
+      fi
+      if [ -n "$excludes" ]; then echo "EXCLUDE_CONTAINERS requires exclude mode"; return 2; fi
+      ;;
+    exclude|all)
+      if [ -n "$includes" ]; then echo "CONTAINERS must be empty in $mode mode"; return 2; fi
+      if [ -n "$excludes" ] && { [ "$mode" = all ] || ! valid_id_list "$excludes"; }; then
+        echo "EXCLUDE_CONTAINERS requires exclude mode and numeric IDs"; return 2
+      fi
+      ;;
+    *) echo "Invalid CONTAINER_MODE: expected include, exclude, or all"; return 2 ;;
+  esac
+}
+
+discover_local_lxcs() {
+  local data rows id state name
+  LOCAL_LXC_IDS=()
+  LXC_LABELS=()
+  INVENTORY_ERROR=""
+  if [[ ! "$NODE_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]]; then
+    INVENTORY_ERROR="Cannot determine local Proxmox node name"; return 1
+  fi
+  if ! data=$(pvesh --noproxy get "/nodes/$NODE_NAME/lxc" --output-format json); then
+    INVENTORY_ERROR="Local LXC inventory query failed (node $NODE_NAME)"; return 1
+  fi
+  # Parse the per-node, LXC-only API. JSON::PP ships with Perl; do not
+  # interpret a failed command, blank output, or a partial response as [].
+  if ! rows=$(LOCAL_NODE="$NODE_NAME" perl -MJSON::PP -0777 -ne '
+    my $rows = decode_json($_);
+    die "expected an LXC array\n" unless ref($rows) eq "ARRAY";
+    my %seen;
+    for my $row (@$rows) {
+      die "invalid LXC row\n" unless ref($row) eq "HASH" &&
+        !ref($row->{vmid}) && ($row->{vmid} // "") =~ /\A[1-9][0-9]{0,8}\z/ &&
+        ($row->{status} // "") =~ /\A(?:running|stopped)\z/ &&
+        (!exists($row->{type}) || ($row->{type} // "") eq "lxc") &&
+        (!exists($row->{node}) || ($row->{node} // "") eq $ENV{LOCAL_NODE}) &&
+        !$seen{$row->{vmid}}++;
+    }
+    for my $row (sort { $a->{vmid} <=> $b->{vmid} } @$rows) {
+      my $name = $row->{name} // "";
+      $name = "" if ref $name;
+      $name =~ s/[^a-zA-Z0-9._-]/?/g;
+      printf "%s\t%s\t%s\n", $row->{vmid}, $row->{status}, $name;
+    }
+  ' 2>/dev/null <<<"$data"); then
+    INVENTORY_ERROR="Malformed local LXC inventory (node $NODE_NAME)"; return 1
+  fi
+  while IFS=$'\t' read -r id state name; do
+    [ -n "$id" ] || continue
+    LOCAL_LXC_IDS+=("$id")
+    LXC_LABELS[$id]="${name:-CT$id} ($state)"
+  done <<<"$rows"
+}
+
+# Return 0 for an exact eligible tag, 1 for no tag, 2 for an unknown result.
+check_community_tags() {
+  local config tags
+  config=$(pvesh --noproxy get "/nodes/$NODE_NAME/lxc/$1/config" --output-format json) || return 2
+  tags=$(perl -MJSON::PP -0777 -ne '
+    my $config = decode_json($_);
+    die "invalid LXC config\n" unless ref($config) eq "HASH";
+    if (exists $config->{tags}) {
+      die "invalid tags field\n" unless defined($config->{tags}) && !ref($config->{tags}) &&
+        $config->{tags} =~ /\A[a-zA-Z0-9_+.\-;,\s]*\z/;
+      print $config->{tags};
+    }
+  ' 2>/dev/null <<<"$config") || return 2
+  tags=${tags//[[:space:],]/;}
+  [[ ";$tags;" == *';community-script;'* || ";$tags;" == *';proxmox-helper-scripts;'* ]]
+}
+
+# Selection is separate from inventory, and does not alter configured lists.
+select_local_lxcs() {
+  local mode=$1 includes=$2 excludes=$3 id tag_status
+  local -a ids
+  SELECTED_IDS=() MISSING_IDS=() SKIPPED_IDS=() ELIGIBILITY_ERRORS=()
+  if [ "$mode" = include ]; then
+    IFS=, read -ra ids <<<"$includes"
+    for id in "${ids[@]}"; do
+      if [[ ${LXC_LABELS[$id]+local} ]]; then
+        SELECTED_IDS+=("$id")
+      else
+        MISSING_IDS+=("$id")
+        SKIPPED_IDS+=("$id:not_local")
+      fi
+    done
+  else
+    IFS=, read -ra ids <<<"$excludes"
+    for id in "${ids[@]}"; do
+      [[ ${LXC_LABELS[$id]+local} ]] || MISSING_IDS+=("$id")
+    done
+    for id in "${LOCAL_LXC_IDS[@]}"; do
+      if list_has_id "$excludes" "$id"; then
+        SKIPPED_IDS+=("$id:excluded")
+      elif check_community_tags "$id"; then
+        SELECTED_IDS+=("$id")
+      else
+        tag_status=$?
+        if [ "$tag_status" -eq 2 ]; then
+          ELIGIBILITY_ERRORS+=("$id")
+          SKIPPED_IDS+=("$id:config_lookup_failed")
+        else
+          SKIPPED_IDS+=("$id:untagged")
+        fi
+      fi
+    done
+  fi
+}
+
+join_ids() { local IFS=,; printf '%s' "$*"; }
+# END SHARED SELECTION
 
 case "${1:-}" in
   --refresh-upstream-cache) REFRESH_ONLY=yes ;;
   --status) STATUS_ONLY=yes ;;
-  --dry-run) CLI_DRY_RUN=yes ;;
-  --help|-h) echo "Usage: $0 [--dry-run|--status|--refresh-upstream-cache] [container_ids] [backup_storage] [dry-run]"; exit 0 ;;
-  *)
-    if [ "$#" -gt 0 ]; then
-      CLI_HAS_CONTAINERS=yes
-      CLI_CONTAINERS="$1"
-      CLI_BACKUP_STORAGE="${2:-}"
-      CLI_BACKUP_STORAGE_SET=yes
-      [ "${2:-}" = "dry-run" ] && { CLI_DRY_RUN=yes; CLI_BACKUP_STORAGE=""; CLI_BACKUP_STORAGE_SET=no; }
-      [ "${3:-}" = "dry-run" ] && CLI_DRY_RUN=yes
-    fi
-    ;;
+  --preview) PREVIEW_ONLY=yes; shift ;;
+  --dry-run) CLI_DRY_RUN=yes; shift ;;
+  --help|-h)
+    printf 'Usage: %s [--dry-run] [container_ids] [backup_storage] [dry-run]\n       %s --preview [container_ids]\n       %s --status|--refresh-upstream-cache\n' "$0" "$0" "$0"
+    exit 0 ;;
 esac
+if [ "$PREVIEW_ONLY" = yes ] && [ "$#" -gt 1 ]; then
+  echo '[ERROR] Expected --preview [container_ids]' >&2
+  exit 2
+fi
+if [ "$STATUS_ONLY" = no ] && [ "$REFRESH_ONLY" = no ]; then
+  if [ "$#" -gt 0 ]; then
+    if [ "$#" -gt 3 ] || { [ "$#" -eq 3 ] && [ "$3" != dry-run ]; }; then
+      echo "[ERROR] Expected container_ids [backup_storage] [dry-run]" >&2
+      exit 2
+    fi
+    CLI_HAS_CONTAINERS=yes
+    CLI_CONTAINERS=$(normalize_container_list "$1")
+    CLI_BACKUP_STORAGE="${2:-}"
+    CLI_BACKUP_STORAGE_SET=yes
+    [ "${2:-}" = dry-run ] && { CLI_DRY_RUN=yes; CLI_BACKUP_STORAGE=""; CLI_BACKUP_STORAGE_SET=no; }
+    [ "${3:-}" = dry-run ] && CLI_DRY_RUN=yes
+    # A named dry-run combined with only a list can use configured storage.
+    [ "$CLI_DRY_RUN" = yes ] && [ "$#" -eq 1 ] && CLI_BACKUP_STORAGE_SET=no
+  fi
+fi
 
 load_config_status=0
-load_config || load_config_status=$?
-if [ "$load_config_status" -ne 0 ] && [ "$STATUS_ONLY" != yes ]; then
+read_settings "$CONFIG_FILE" || load_config_status=$?
+if [ "$load_config_status" -ne 0 ] && [ "$STATUS_ONLY" != yes ] && [ "$REFRESH_ONLY" != yes ]; then
+  echo "[ERROR] $CONFIG_LOAD_ERROR" >&2
   exit "$load_config_status"
 fi
-# Effective precedence: built-in defaults < environment/default variables < config < explicit CLI arguments.
+# Defaults < environment < config < CLI. Positional IDs always narrow to include.
+EFFECTIVE_CONTAINER_MODE=$CONTAINER_MODE
+ACTIVE_INCLUDE_IDS=$CONTAINERS
+ACTIVE_EXCLUSION_IDS=$EXCLUDE_CONTAINERS
 if [ "$CLI_HAS_CONTAINERS" = yes ]; then
-  CONTAINERS="$CLI_CONTAINERS"
+  EFFECTIVE_CONTAINER_MODE=include
+  ACTIVE_INCLUDE_IDS=$CLI_CONTAINERS
+  ACTIVE_EXCLUSION_IDS=""
 fi
 if [ "$CLI_BACKUP_STORAGE_SET" = yes ]; then
   BACKUP_STORAGE="$CLI_BACKUP_STORAGE"
@@ -112,7 +299,42 @@ if [ "$CLI_DRY_RUN" = yes ]; then
   DRY_RUN=yes
 fi
 
-NODE_NAME="$(hostname -s)"
+NODE_NAME="$(hostname -s 2>/dev/null || true)"
+declare -A LXC_LABELS=()
+validate_effective_selection() {
+  local error
+  if ! error=$(validate_selection "$CONTAINER_MODE" "$CONTAINERS" "$EXCLUDE_CONTAINERS" "$CLI_HAS_CONTAINERS") ||
+     ! error=$(validate_selection "$EFFECTIVE_CONTAINER_MODE" "$ACTIVE_INCLUDE_IDS" "$ACTIVE_EXCLUSION_IDS"); then
+    echo "[ERROR] $error" >&2
+    return 2
+  fi
+}
+
+if [ "$PREVIEW_ONLY" = yes ]; then
+  validate_effective_selection || exit 2
+  if ! discover_local_lxcs; then
+    echo "[ERROR] $INVENTORY_ERROR" >&2
+    exit 1
+  fi
+  select_local_lxcs "$EFFECTIVE_CONTAINER_MODE" "$ACTIVE_INCLUDE_IDS" "$ACTIVE_EXCLUSION_IDS"
+  printf 'Read-only selection preview (no upstream execution)\n'
+  printf 'Configured mode: %s\nEffective mode: %s\n' "$CONTAINER_MODE" "$EFFECTIVE_CONTAINER_MODE"
+  printf 'Configured include IDs: %s\nConfigured exclusions: %s\n' "${CONTAINERS:-none}" "${EXCLUDE_CONTAINERS:-none}"
+  preview_ids=$(join_ids "${SELECTED_IDS[@]}")
+  printf 'Selected now (%s): %s\n' "${#SELECTED_IDS[@]}" "${preview_ids:-none}"
+  if [ "${#MISSING_IDS[@]}" -gt 0 ]; then
+    printf 'Missing or non-local IDs: %s\n' "$(join_ids "${MISSING_IDS[@]}")"
+  fi
+  if [ "${#SKIPPED_IDS[@]}" -gt 0 ]; then
+    printf 'Skipped IDs: %s\n' "$(join_ids "${SKIPPED_IDS[@]}")"
+  fi
+  if [ "${#ELIGIBILITY_ERRORS[@]}" -gt 0 ]; then
+    printf '[ERROR] Incomplete preview; eligibility lookup failed for: %s\n' "$(join_ids "${ELIGIBILITY_ERRORS[@]}")" >&2
+    exit 1
+  fi
+  exit 0
+fi
+
 TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S')"
 TIMESTAMP_FILE="$(date '+%Y%m%d_%H%M%S')"
 LOG_DIR="${UPDATE_COMMUNITY_APPS_LOG_DIR:-/var/log}"
@@ -141,11 +363,6 @@ esac
 [ "$MAX_UPSTREAM_CAPTURE_BYTES" -lt 4096 ] && MAX_UPSTREAM_CAPTURE_BYTES=4096
 mkdir -p "$LOG_DIR" 2>/dev/null || true
 
-# Accept IDs separated by commas and/or whitespace. Whiptail checklists return
-# multiple selections as a space-separated list, while cron entries are stored as
-# comma-separated lists. Normalize both forms before passing them upstream.
-CONTAINERS=$(echo "$CONTAINERS" | tr '[:space:]' ',' | sed -E 's/,+/,/g; s/^,//; s/,$//')
-
 add_config_warning() { CONFIG_WARNINGS+=("$1"); }
 
 # Validate according to execution mode. Status is diagnostic: broken config is
@@ -153,9 +370,7 @@ add_config_warning() { CONFIG_WARNINGS+=("$1"); }
 # checks what it actually needs. Normal and dry-run updates stay strict.
 if [ "$STATUS_ONLY" = yes ]; then
   [ "$load_config_status" -eq 0 ] || add_config_warning "$CONFIG_LOAD_ERROR"
-  if [ -n "$CONTAINERS" ] && [[ ! "$CONTAINERS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
-    add_config_warning "Container IDs must be a comma-separated list of numeric IDs: $CONTAINERS"
-  fi
+  selection_error=$(validate_selection "$CONTAINER_MODE" "$CONTAINERS" "$EXCLUDE_CONTAINERS" yes) || add_config_warning "$selection_error"
   backup_status=$(normalize_bool "$BACKUP") || backup_status=invalid
   notify_status=$(normalize_bool "$NOTIFY") || notify_status=invalid
   auto_reboot_status=$(normalize_bool "$AUTO_REBOOT") || auto_reboot_status=invalid
@@ -176,10 +391,7 @@ elif [ "$REFRESH_ONLY" = yes ]; then
   # Only the settings used to download/validate the upstream script matter here.
   [[ "$UPSTREAM_SCRIPT_URL" =~ ^https?://[^[:space:]]+$ ]] || { echo "[ERROR] Invalid upstream script URL" >&2; exit 2; }
 else
-  if [[ ! "$CONTAINERS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
-    echo "[ERROR] Container IDs must be a comma-separated list of numeric IDs: $CONTAINERS" >&2
-    exit 2
-  fi
+  validate_effective_selection || exit 2
   BACKUP=$(normalize_bool "$BACKUP") || { echo "[ERROR] Invalid BACKUP value" >&2; exit 2; }
   NOTIFY=$(normalize_bool "$NOTIFY") || { echo "[ERROR] Invalid NOTIFY value" >&2; exit 2; }
   AUTO_REBOOT=$(normalize_bool "$AUTO_REBOOT") || { echo "[ERROR] Invalid AUTO_REBOOT value" >&2; exit 2; }
@@ -194,16 +406,15 @@ else
 fi
 
 env_args=(
-  var_container="$CONTAINERS"
   var_backup="$BACKUP"
   var_unattended=yes
   var_skip_confirm=yes
   var_continue_on_error=yes
   var_auto_reboot="$AUTO_REBOOT"
+  var_dry_run="$DRY_RUN"
 )
 
 [ "$BACKUP" = "yes" ] && env_args+=(var_backup_storage="$BACKUP_STORAGE")
-[ "$DRY_RUN" = "yes" ] && env_args+=(var_dry_run=yes)
 
 # ── Upstream cache (last-known-good update-apps.sh) ─────────────────────────
 sha_file() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
@@ -294,18 +505,41 @@ healthcheck_ping() {
   fi
 }
 
-write_skipped_invocation_status() {
-  local tmp
+status_value() {
+  local value
+  value=$(sed -n "s/^$1=//p" "$STATUS_FILE" 2>/dev/null) || true
+  printf '%s\n' "${value:-none}"
+}
+
+write_invocation_fields() {
+  echo "last_invocation_result=$1"
+  echo "last_invocation_reason=$2"
+  echo "last_invocation_timestamp=$TIMESTAMP"
+  [ "$2" != already_running ] || return 0
+  echo "last_invocation_exit_code=$EXIT_CODE"
+  echo "last_invocation_configured_mode=$CONTAINER_MODE"
+  echo "last_invocation_effective_mode=$EFFECTIVE_CONTAINER_MODE"
+  echo "last_invocation_include_ids=$CONTAINERS"
+  echo "last_invocation_excluded_ids=$EXCLUDE_CONTAINERS"
+  echo "last_invocation_selected_ids=$EFFECTIVE_SELECTED_IDS"
+  echo "last_invocation_selected_count=$CONTAINER_COUNT"
+  echo "last_invocation_missing_ids=$MISSING_LOCAL_IDS"
+  echo "last_invocation_skipped_ids=$SKIPPED_WITH_REASONS"
+  echo "last_invocation_eligibility_errors=$LOOKUP_ERROR_IDS"
+  echo "last_invocation_inventory_error=$INVENTORY_ERROR"
+  echo "last_invocation_log_file=$LOG_FILE"
+}
+
+write_invocation_status() {
+  local result=$1 reason=$2 tmp
   tmp=$(mktemp "${STATUS_FILE}.tmp.XXXXXX") || return 0
-  if [ -f "$STATUS_FILE" ]; then
-    grep -Ev '^(last_invocation_result|last_invocation_reason|last_invocation_timestamp)=' "$STATUS_FILE" >"$tmp" 2>/dev/null || true
+  if [ -f "$STATUS_FILE" ] && ! sed '/^last_invocation_[a-z_]*=/d' "$STATUS_FILE" >"$tmp"; then
+    rm -f "$tmp"
+    return 0
   fi
-  {
-    echo "last_invocation_result=skipped"
-    echo "last_invocation_reason=already_running"
-    echo "last_invocation_timestamp=${TIMESTAMP}"
-  } >>"$tmp"
-  mv -f "$tmp" "$STATUS_FILE" 2>/dev/null || rm -f "$tmp"
+  if ! write_invocation_fields "$result" "$reason" >>"$tmp" || ! mv -f "$tmp" "$STATUS_FILE"; then
+    rm -f "$tmp"
+  fi
 }
 
 if [ "$REFRESH_ONLY" = yes ]; then
@@ -321,7 +555,9 @@ fi
 if [ "${STATUS_ONLY:-no}" = yes ]; then
   echo "Worker installed: yes"
   echo "Worker SHA256: $(sha_file "$0")"
+  echo "Configured selection mode: $CONTAINER_MODE"
   echo "Configured containers: ${CONTAINERS:-not configured}"
+  echo "Configured exclusions: ${EXCLUDE_CONTAINERS:-none}"
   echo "Backup: ${backup_status:-$BACKUP}"
   echo "Backup storage: ${BACKUP_STORAGE:-not configured}"
   echo "Notifications: ${notify_status:-$NOTIFY}"
@@ -341,43 +577,46 @@ if [ "${STATUS_ONLY:-no}" = yes ]; then
   echo "  Last refreshed: $(grep -E '^refreshed_at=' "$CACHE_META" 2>/dev/null | cut -d= -f2- || echo unknown)"
   echo "  Age: $(cache_age_seconds 2>/dev/null || echo unknown)"
   echo "Last invocation:"
-  echo "  Result: $(grep -E '^last_invocation_result=' "$STATUS_FILE" 2>/dev/null | cut -d= -f2- || echo none)"
-  echo "  Reason: $(grep -E '^last_invocation_reason=' "$STATUS_FILE" 2>/dev/null | cut -d= -f2- || echo none)"
-  echo "  Timestamp: $(grep -E '^last_invocation_timestamp=' "$STATUS_FILE" 2>/dev/null | cut -d= -f2- || echo none)"
+  echo "  Result: $(status_value last_invocation_result)"
+  echo "  Reason: $(status_value last_invocation_reason)"
+  echo "  Timestamp: $(status_value last_invocation_timestamp)"
+  echo "  Exit code: $(status_value last_invocation_exit_code)"
+  echo "  Selection mode: $(status_value last_invocation_effective_mode)"
+  echo "  Selected IDs: $(status_value last_invocation_selected_ids)"
+  echo "  Selected count: $(status_value last_invocation_selected_count)"
+  echo "  Missing or non-local IDs: $(status_value last_invocation_missing_ids)"
+  echo "  Skipped IDs: $(status_value last_invocation_skipped_ids)"
+  echo "  Eligibility lookup errors: $(status_value last_invocation_eligibility_errors)"
+  echo "  Inventory error: $(status_value last_invocation_inventory_error)"
+  echo "  Log: $(status_value last_invocation_log_file)"
   echo "Last completed run:"
-  echo "  Timestamp: $(grep -E '^timestamp=' "$STATUS_FILE" 2>/dev/null | cut -d= -f2- || echo none)"
-  echo "  Exit code: $(grep -E '^exit_code=' "$STATUS_FILE" 2>/dev/null | cut -d= -f2- || echo none)"
-  echo "  Used upstream: $(grep -E '^upstream_used=' "$STATUS_FILE" 2>/dev/null | cut -d= -f2- || echo none)"
-  echo "  Log: $(grep -E '^log_file=' "$STATUS_FILE" 2>/dev/null | cut -d= -f2- || echo none)"
+  echo "  Timestamp: $(status_value timestamp)"
+  echo "  Exit code: $(status_value exit_code)"
+  echo "  Containers: $(status_value containers)"
+  echo "  Errors: $(status_value errors_count)"
+  echo "  Unsuccessful upstream IDs: $(status_value upstream_partial_failure_ids)"
+  echo "  Used upstream: $(status_value upstream_used)"
+  echo "  Log: $(status_value log_file)"
   exit 0
 fi
 
 # ── Concurrency protection ────────────────────────────────────────────────────
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
+exec 9>"$LOCK_FILE" || exit 1
+lock_status=0
+flock -n -E 99 9 || lock_status=$?
+if [ "$lock_status" -eq 99 ]; then
   echo "[WARN] Another update-community-apps run is already active; exiting."
-  write_skipped_invocation_status
+  write_invocation_status skipped already_running
   exit 0
+elif [ "$lock_status" -ne 0 ]; then
+  echo "[ERROR] Could not acquire execution lock: $LOCK_FILE" >&2
+  exit 1
+fi
+# Distinct logs even for two sequential invocations in the same second.
+if [ -e "$LOG_FILE" ]; then
+  LOG_FILE=$(mktemp "${LOG_FILE%.log}-XXXXXX.log") || exit 1
 fi
 healthcheck_ping "/start"
-
-# ── Run upstream update script ────────────────────────────────────────────────
-# Capture the exit code explicitly rather than relying on set -e, so downstream
-# processing always runs (summary parsing, notification, status file) even when
-# the upstream script fails on individual containers.
-EXIT_CODE=0
-UPSTREAM_OUTPUT="$(mktemp)"
-UPSTREAM_LOG_SCAN_MARKER="$(mktemp)"
-if ! select_upstream_script; then
-  EXIT_CODE=1
-else
-  # Capture only the tail of upstream's noisy TTY-style stream. The useful
-  # upstream "Full log:" pointer is printed at the end, and tail -c keeps the
-  # temporary capture bounded even if spinner output goes feral mid-run.
-  env "${env_args[@]}" bash "$CACHE_FILE" 2>&1 | tail -c "$MAX_UPSTREAM_CAPTURE_BYTES" >"$UPSTREAM_OUTPUT"
-  EXIT_CODE=${PIPESTATUS[0]}
-fi
-
 
 # ── Produce a clean readable log (I2 fix) ─────────────────────────────────────
 # The upstream script writes terminal escape codes, ANSI sequences, redraws,
@@ -486,28 +725,133 @@ find_latest_upstream_log() {
     | awk 'NR == 1 { $1=""; sub(/^ /, ""); print; exit }'
 }
 
-if [ -f "$UPSTREAM_OUTPUT" ] && [ -s "$UPSTREAM_OUTPUT" ]; then
-  UPSTREAM_FULL_LOG=$(awk -F'Full log: ' '/Full log: / { value=$2 } END { print value }' "$UPSTREAM_OUTPUT" 2>/dev/null | tr -d '\r' || true)
-  if [ -n "$UPSTREAM_FULL_LOG" ] && [ -r "$UPSTREAM_FULL_LOG" ]; then
-    write_capped_clean_log "$UPSTREAM_FULL_LOG" "$LOG_FILE"
-    append_worker_log_note "Copied upstream log from Full log pointer: $UPSTREAM_FULL_LOG"
-  elif UPSTREAM_FULL_LOG=$(find_latest_upstream_log) && [ -n "$UPSTREAM_FULL_LOG" ] && [ -r "$UPSTREAM_FULL_LOG" ]; then
-    write_capped_clean_log "$UPSTREAM_FULL_LOG" "$LOG_FILE"
-    append_worker_log_note "Copied latest upstream log because no Full log pointer was printed: $UPSTREAM_FULL_LOG"
-  else
-    # Fallback for upstream format changes or missing files: keep a readable log
-    # rather than no log at all.
+collect_upstream_log() {
+  local upstream_full_log
+  if [ -s "$UPSTREAM_OUTPUT" ]; then
+    upstream_full_log=$(awk -F'Full log: ' '/Full log: / { value=$2 } END { print value }' "$UPSTREAM_OUTPUT" | tr -d '\r' || true)
+    if [ -n "$upstream_full_log" ] && [ -r "$upstream_full_log" ] && [ "$upstream_full_log" -nt "$UPSTREAM_LOG_SCAN_MARKER" ]; then
+      write_capped_clean_log "$upstream_full_log" "$LOG_FILE"
+      append_worker_log_note "Copied upstream log from Full log pointer: $upstream_full_log"
+      return
+    fi
+  fi
+  if upstream_full_log=$(find_latest_upstream_log) && [ -n "$upstream_full_log" ] && [ -r "$upstream_full_log" ]; then
+    write_capped_clean_log "$upstream_full_log" "$LOG_FILE"
+    if [ -s "$UPSTREAM_OUTPUT" ]; then
+      append_worker_log_note "Copied latest upstream log because no Full log pointer was printed: $upstream_full_log"
+    else
+      append_worker_log_note "Copied latest upstream log after empty terminal capture: $upstream_full_log"
+    fi
+  elif [ -s "$UPSTREAM_OUTPUT" ]; then
     write_capped_clean_log "$UPSTREAM_OUTPUT" "$LOG_FILE"
     append_worker_log_note "Fell back to captured upstream terminal output; no readable upstream log file was found."
+  else
+    append_worker_log_note "No upstream output or upstream log file was available."
   fi
-elif UPSTREAM_FULL_LOG=$(find_latest_upstream_log) && [ -n "$UPSTREAM_FULL_LOG" ] && [ -r "$UPSTREAM_FULL_LOG" ]; then
-  write_capped_clean_log "$UPSTREAM_FULL_LOG" "$LOG_FILE"
-  append_worker_log_note "Copied latest upstream log after empty terminal capture: $UPSTREAM_FULL_LOG"
+}
+
+EXIT_CODE=0
+INVOCATION_RESULT=completed
+INVOCATION_REASON=none
+INVOCATION_MESSAGE=""
+INVENTORY_ERROR=""
+SELECTED_IDS=() MISSING_IDS=() SKIPPED_IDS=() ELIGIBILITY_ERRORS=()
+UPSTREAM_PARTIAL_FAILURES=""
+RUN_TMP_DIR=""
+trap '[ -z "$RUN_TMP_DIR" ] || rm -rf -- "$RUN_TMP_DIR"' EXIT
+
+run_upstream() {
+  # Only create/scan temporary logs when upstream actually runs.
+  RUN_TMP_DIR=$(mktemp -d) || return 1
+  UPSTREAM_OUTPUT="$RUN_TMP_DIR/output"
+  UPSTREAM_LOG_SCAN_MARKER="$RUN_TMP_DIR/start"
+  # Compare modification times, not the timestamp in upstream's filename.
+  touch "$UPSTREAM_LOG_SCAN_MARKER" || return 1
+  env "${env_args[@]}" var_container="$(join_ids "${SELECTED_IDS[@]}")" bash "$CACHE_FILE" \
+    2>&1 | tail -c "$MAX_UPSTREAM_CAPTURE_BYTES" >"$UPSTREAM_OUTPUT"
+  local -a pipeline_status=("${PIPESTATUS[@]}")
+  EXIT_CODE=${pipeline_status[0]}
+  if [ "${pipeline_status[1]}" -ne 0 ] && [ "$EXIT_CODE" -eq 0 ]; then EXIT_CODE=1; fi
+  collect_upstream_log
+  # Upstream can return zero after continuing or restoring a failed update.
+  # Check its structured summary rows (not free-form words in app output).
+  UPSTREAM_PARTIAL_FAILURES=$({ sanitize_log_for_file <"$UPSTREAM_OUTPUT"; cat "$LOG_FILE"; } 2>/dev/null |
+    awk '$1=="CTID" && $2=="Service" && $3=="Status" && $4=="Details" { header=1; next }
+         /^━━/ { in_table=header; header=0; next }
+         in_table && $1 ~ /^[0-9]+$/ && $3 ~ /^(ERROR|FAILED|RESTORED)$/ && !seen[$1]++ { print $1 }' |
+    paste -sd, -)
+  return 0
+}
+
+preflight_inventory_failure() {
+  EXIT_CODE=1 INVOCATION_RESULT=failed INVOCATION_REASON=inventory_error
+  INVOCATION_MESSAGE="[ERROR] $INVENTORY_ERROR; upstream was not run."
+  SELECTED_IDS=()
+}
+
+if ! discover_local_lxcs; then
+  preflight_inventory_failure
 else
-  : > "$LOG_FILE" 2>/dev/null || true
-  append_worker_log_note "No upstream output or upstream log file was available."
+  select_local_lxcs "$EFFECTIVE_CONTAINER_MODE" "$ACTIVE_INCLUDE_IDS" "$ACTIVE_EXCLUSION_IDS"
+  if [ "${#SELECTED_IDS[@]}" -gt 0 ]; then
+    if ! select_upstream_script; then
+      EXIT_CODE=1
+    elif ! discover_local_lxcs; then
+      preflight_inventory_failure
+    else
+      # Recheck only the original selection; newly local or tagged IDs wait
+      # for the next invocation. Explicit include IDs remain tag-independent.
+      dispatch_ids=()
+      for id in "${SELECTED_IDS[@]}"; do
+        if [[ ! ${LXC_LABELS[$id]+local} ]]; then
+          MISSING_IDS+=("$id")
+          SKIPPED_IDS+=("$id:departed_before_dispatch")
+        elif [ "$EFFECTIVE_CONTAINER_MODE" = include ] || check_community_tags "$id"; then
+          dispatch_ids+=("$id")
+        elif [ "$?" -eq 2 ]; then
+          ELIGIBILITY_ERRORS+=("$id")
+          SKIPPED_IDS+=("$id:config_lookup_failed_before_dispatch")
+        else
+          SKIPPED_IDS+=("$id:tag_removed_before_dispatch")
+        fi
+      done
+      SELECTED_IDS=("${dispatch_ids[@]}")
+      if [ "${#SELECTED_IDS[@]}" -gt 0 ] && ! run_upstream; then
+        EXIT_CODE=1
+        INVOCATION_MESSAGE="[ERROR] Could not prepare upstream output capture."
+      fi
+    fi
+  fi
+  if [ "$INVOCATION_REASON" = none ]; then
+    if [ "${#ELIGIBILITY_ERRORS[@]}" -gt 0 ]; then
+      [ "$EXIT_CODE" -ne 0 ] || EXIT_CODE=1
+      INVOCATION_MESSAGE="[ERROR] Eligibility lookup failed for: $(join_ids "${ELIGIBILITY_ERRORS[@]}"). Selection was incomplete."
+    fi
+    if [ "${#SELECTED_IDS[@]}" -eq 0 ]; then
+      if [ "$EXIT_CODE" -eq 0 ]; then
+        INVOCATION_RESULT=skipped INVOCATION_REASON=no_local_selection
+        INVOCATION_MESSAGE="Skipped (no-op): no eligible local LXCs; upstream was not run."
+      else
+        INVOCATION_RESULT=failed INVOCATION_REASON=eligibility_lookup_failed
+      fi
+    fi
+  fi
 fi
-rm -f "$UPSTREAM_OUTPUT" "$UPSTREAM_LOG_SCAN_MARKER"
+if [ -n "$UPSTREAM_PARTIAL_FAILURES" ]; then
+  [ "$EXIT_CODE" -ne 0 ] || EXIT_CODE=1
+  append_worker_log_note "[ERROR] Upstream summary reported unsuccessful updates for: $UPSTREAM_PARTIAL_FAILURES"
+fi
+
+EFFECTIVE_SELECTED_IDS=$(join_ids "${SELECTED_IDS[@]}")
+CONTAINER_COUNT=${#SELECTED_IDS[@]}
+MISSING_LOCAL_IDS=$(join_ids "${MISSING_IDS[@]}")
+SKIPPED_WITH_REASONS=$(join_ids "${SKIPPED_IDS[@]}")
+LOOKUP_ERROR_IDS=$(join_ids "${ELIGIBILITY_ERRORS[@]}")
+SELECTION_SUMMARY="Selection: $EFFECTIVE_CONTAINER_MODE (configured: $CONTAINER_MODE); selected $CONTAINER_COUNT: ${EFFECTIVE_SELECTED_IDS:-none}"
+append_worker_log_note "$SELECTION_SUMMARY"
+[ -z "$MISSING_LOCAL_IDS" ] || append_worker_log_note "[WARN] Missing or non-local IDs: $MISSING_LOCAL_IDS"
+[ -z "$SKIPPED_WITH_REASONS" ] || append_worker_log_note "Skipped IDs: $SKIPPED_WITH_REASONS"
+[ -z "$INVOCATION_MESSAGE" ] || append_worker_log_note "$INVOCATION_MESSAGE"
 
 # The upstream-cache summary is appended AFTER the clean log is written, since
 # write_capped_clean_log overwrites LOG_FILE with the sanitized upstream output.
@@ -581,34 +925,39 @@ LOG_WITHOUT_SUMMARY=$(awk '
 # ── Write last-run status file (I3 fix) ───────────────────────────────────────
 # Provides a machine-readable status that the installer's Status menu reads.
 # Also useful for monitoring scripts and debugging.
-CONTAINER_COUNT=$(echo "$CONTAINERS" | tr ',' '\n' | wc -l)
 ERROR_COUNT=$(grep -c 'exit code [1-9]' "$LOG_FOR_PARSE" 2>/dev/null || true)
 ERROR_COUNT=${ERROR_COUNT:-0}
 
-{
-  echo "last_invocation_result=completed"
-  echo "last_invocation_reason=none"
-  echo "last_invocation_timestamp=${TIMESTAMP}"
-  echo "exit_code=${EXIT_CODE}"
-  echo "timestamp=${TIMESTAMP}"
-  echo "node=${NODE_NAME}"
-  echo "containers=${CONTAINERS}"
-  echo "container_count=${CONTAINER_COUNT}"
-  echo "backup_storage=${BACKUP_STORAGE}"
-  echo "backup_enabled=${BACKUP}"
-  echo "dry_run=${DRY_RUN}"
-  echo "notify=${NOTIFY}"
-  echo "errors_count=${ERROR_COUNT}"
-  echo "log_file=${LOG_FILE}"
-  echo "max_worker_log_bytes=${MAX_WORKER_LOG_BYTES}"
-  echo "max_upstream_capture_bytes=${MAX_UPSTREAM_CAPTURE_BYTES}"
-  echo "upstream_used=${UPSTREAM_USED}"
-  echo "upstream_sha256=${UPSTREAM_SHA256}"
-  echo "upstream_refresh_status=${UPSTREAM_REFRESH_STATUS}"
-  echo "upstream_cache_age=${UPSTREAM_CACHE_AGE}"
-  echo "healthcheck=$([ -n "$HEALTHCHECK_URL" ] && echo enabled || echo disabled)"
-} > "${STATUS_FILE}.tmp" 2>/dev/null || true
-mv -f "${STATUS_FILE}.tmp" "$STATUS_FILE" 2>/dev/null || true
+if [ "$INVOCATION_RESULT" = completed ]; then
+  if status_tmp=$(mktemp "${STATUS_FILE}.tmp.XXXXXX"); then
+    if ! {
+      write_invocation_fields "$INVOCATION_RESULT" "$INVOCATION_REASON"
+      echo "exit_code=${EXIT_CODE}"
+      echo "timestamp=${TIMESTAMP}"
+      echo "node=${NODE_NAME}"
+      echo "containers=${EFFECTIVE_SELECTED_IDS}"
+      echo "container_count=${CONTAINER_COUNT}"
+      echo "backup_storage=${BACKUP_STORAGE}"
+      echo "backup_enabled=${BACKUP}"
+      echo "dry_run=${DRY_RUN}"
+      echo "notify=${NOTIFY}"
+      echo "errors_count=${ERROR_COUNT}"
+      echo "upstream_partial_failure_ids=${UPSTREAM_PARTIAL_FAILURES}"
+      echo "log_file=${LOG_FILE}"
+      echo "max_worker_log_bytes=${MAX_WORKER_LOG_BYTES}"
+      echo "max_upstream_capture_bytes=${MAX_UPSTREAM_CAPTURE_BYTES}"
+      echo "upstream_used=${UPSTREAM_USED}"
+      echo "upstream_sha256=${UPSTREAM_SHA256}"
+      echo "upstream_refresh_status=${UPSTREAM_REFRESH_STATUS}"
+      echo "upstream_cache_age=${UPSTREAM_CACHE_AGE}"
+      echo "healthcheck=$([ -n "$HEALTHCHECK_URL" ] && echo enabled || echo disabled)"
+    } > "$status_tmp" || ! mv -f "$status_tmp" "$STATUS_FILE"; then
+      rm -f "$status_tmp"
+    fi
+  fi
+else
+  write_invocation_status "$INVOCATION_RESULT" "$INVOCATION_REASON"
+fi
 
 # Proxmox webhook notification templates can be rendered or consumed by targets
 # that do not preserve UTF-8 correctly. Keep notification title/body ASCII-only
@@ -684,11 +1033,15 @@ sanitize_log_for_notification() {
 
 # Always print summary to stdout (for cron mail / log capture)
 echo "===== Community Apps Update - $NODE_NAME - $TIMESTAMP ====="
+echo "$SELECTION_SUMMARY"
+[ -z "$MISSING_LOCAL_IDS" ] || echo "Missing or non-local IDs: $MISSING_LOCAL_IDS"
+[ -z "$INVOCATION_MESSAGE" ] || echo "$INVOCATION_MESSAGE"
 if [ "$BACKUP" = "yes" ]; then
-  echo "Containers: $CONTAINERS | Backup: $BACKUP_STORAGE | Backup enabled: yes"
+  echo "Containers: ${EFFECTIVE_SELECTED_IDS:-none} | Backup: $BACKUP_STORAGE | Backup enabled: yes"
 else
-  echo "Containers: $CONTAINERS | Backup: disabled"
+  echo "Containers: ${EFFECTIVE_SELECTED_IDS:-none} | Backup: disabled"
 fi
+[ -z "$UPSTREAM_PARTIAL_FAILURES" ] || echo "Unsuccessful upstream results: $UPSTREAM_PARTIAL_FAILURES"
 [ "$DRY_RUN" = "yes" ] && echo "Mode: DRY-RUN"
 [ "$UPSTREAM_USED" = "cached" ] && echo "WARNING: Used cached upstream update-apps.sh"
 echo ""
@@ -706,10 +1059,14 @@ if [ "$NOTIFY" = "yes" ]; then
   NOTIFICATION_BODY=$(mktemp)
   {
     echo "===== Community Apps Update - $NODE_NAME - $TIMESTAMP ====="
+    echo "$SELECTION_SUMMARY"
+    [ -z "$MISSING_LOCAL_IDS" ] || echo "Missing or non-local IDs: $MISSING_LOCAL_IDS"
+    [ -z "$INVOCATION_MESSAGE" ] || echo "$INVOCATION_MESSAGE"
+    [ -z "$UPSTREAM_PARTIAL_FAILURES" ] || echo "Unsuccessful upstream results: $UPSTREAM_PARTIAL_FAILURES"
     if [ "$BACKUP" = "yes" ]; then
-      echo "Containers: $CONTAINERS | Backup: $BACKUP_STORAGE"
+      echo "Containers: ${EFFECTIVE_SELECTED_IDS:-none} | Backup: $BACKUP_STORAGE"
     else
-      echo "Containers: $CONTAINERS | Backup: disabled"
+      echo "Containers: ${EFFECTIVE_SELECTED_IDS:-none} | Backup: disabled"
     fi
     [ "$DRY_RUN" = "yes" ] && echo "Mode: DRY-RUN"
     [ "$UPSTREAM_USED" = "cached" ] && echo "WARNING: Used cached upstream update-apps.sh (${UPSTREAM_SHA256})"
@@ -737,7 +1094,7 @@ if [ "$NOTIFY" = "yes" ]; then
   # because PVE::Notify requires a renderable subject/body template for each
   # notification name before any target (including webhook targets) can receive
   # the message.
-  TEMPLATE_DIR="/etc/pve/notification-templates/default"
+  TEMPLATE_DIR="${UPDATE_COMMUNITY_APPS_TEMPLATE_DIR:-/etc/pve/notification-templates/default}"
   if mkdir -p "$TEMPLATE_DIR" 2>/dev/null; then
     [ -f "$TEMPLATE_DIR/simple-subject.txt.hbs" ] || printf '%s\n' '{{ title }}' > "$TEMPLATE_DIR/simple-subject.txt.hbs"
     [ -f "$TEMPLATE_DIR/simple-body.txt.hbs" ] || printf '%s\n' '{{ message }}' > "$TEMPLATE_DIR/simple-body.txt.hbs"
