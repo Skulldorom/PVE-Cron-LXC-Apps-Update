@@ -39,5 +39,5 @@ The final success ping is the configured base URL, not `/success`. Healthchecks 
 3. Edit `/etc/update-community-apps.conf`.
 4. Set `HEALTHCHECK_URL`.
 5. Save.
-6. Run a safe dry run: `/usr/local/bin/update-community-apps.sh --dry-run`.
+6. Send a test ping through an upstream dry-run: `/usr/local/bin/update-community-apps.sh --dry-run`. This can start LXCs or repair updater URLs. Read-only `--preview` does not send pings.
 7. Confirm `/start` and final success ping were received.

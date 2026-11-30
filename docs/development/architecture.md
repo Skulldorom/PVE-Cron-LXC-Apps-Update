@@ -11,7 +11,7 @@ lock
   ↓
 local inventory and selection
   ↓
-upstream refresh/cache selection + locality recheck
+upstream refresh/cache selection + locality and dynamic tag recheck
   ↓
 community-scripts update-apps.sh (backup, update, restore, reboot)
   ↓

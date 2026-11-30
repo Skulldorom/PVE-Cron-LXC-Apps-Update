@@ -78,7 +78,9 @@ CONTAINER_MODE=all
 
 In **Edit → Containers**, pick **Include**, **Exclude**, or **All**. Check IDs to update in Include or IDs to omit in Exclude. Existing unavailable IDs remain checked until deliberately removed. Review the effective selection before saving. Changing modes clears inactive lists; All explicitly asks for confirmation of future enrollment. Editing other settings preserves selection and existing cron arguments. Saving a selection change replaces legacy positional cron arguments with a config-driven entry at the same schedule unless you also change the schedule. The preview reflects the config, not positional overrides in any unchanged cron entry.
 
-A valid selection resolving to zero LXCs is a successful no-op with an explanation. An inventory command error or malformed response fails closed; neither case runs upstream. The worker rechecks locality before dispatch, but Proxmox resources can change again during upstream execution. See the [upstream contract audit](../development/upstream-contract.md).
+A valid selection resolving to zero LXCs is a successful no-op with an explanation. An inventory command error or malformed response fails closed; neither case runs upstream. After upstream cache selection, the worker rechecks locality and, in `exclude` and `all`, exact tags for the originally selected IDs. Removed tags and failed lookups are reported and those IDs are dropped. Newly tagged or newly local IDs wait until the next run. A failed lookup makes the run fail even if other eligible LXCs can be processed. Proxmox resources can change again after the recheck. See the [upstream contract audit](../development/upstream-contract.md).
+
+The installer treats only the explicit “no crontab for root” response as an absent schedule. Other read failures block cron changes. If staging or publishing the worker, wrapper, config, or cron replacement fails, the installer reports the error and rolls back files already published where possible. If a cron write fails, inspect `crontab -l -u root` before retrying; the installer does not blindly restore a cron snapshot over potentially concurrent changes.
 
 ## Other options
 

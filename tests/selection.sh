@@ -17,7 +17,7 @@ export UPDATE_COMMUNITY_APPS_LOCK_FILE="$TMPDIR/lock"
 export UPDATE_COMMUNITY_APPS_TEMPLATE_DIR="$TMPDIR/templates"
 export UPDATE_COMMUNITY_APPS_UPSTREAM_SCRIPT_URL=https://upstream.test/update-apps.sh
 export PVE_INVENTORY_FILE="$TMPDIR/inventory" PVE_CONFIG_DIR="$TMPDIR/configs" PVE_EVENTS="$TMPDIR/events"
-export TEST_NEXT_INVENTORY="$TMPDIR/next-inventory" TEST_EVENTS="$PVE_EVENTS"
+export TEST_NEXT_INVENTORY="$TMPDIR/next-inventory" TEST_EVENTS="$PVE_EVENTS" TEST_NEXT_TAGS=''
 export TEST_NOTIFY="$TMPDIR/notification" TEST_HC_BODY="$TMPDIR/healthcheck-body"
 export TEST_UPSTREAM="$TMPDIR/upstream.sh"
 export LC_ALL=C.UTF-8
@@ -47,6 +47,14 @@ case "$url" in
       cp "$TEST_NEXT_INVENTORY" "$PVE_INVENTORY_FILE"
       rm "$TEST_NEXT_INVENTORY"
     fi
+    case "$TEST_NEXT_TAGS" in
+      narrow)
+        printf '{"tags":"community-script-dev"}\n' >"$PVE_CONFIG_DIR/101.json"
+        printf '{"tags":"community-script"}\n' >"$PVE_CONFIG_DIR/103.json"
+        rm "$PVE_CONFIG_DIR/105.json" ;;
+      remove-only) printf '{"tags":"other"}\n' >"$PVE_CONFIG_DIR/101.json" ;;
+      fail-only) rm "$PVE_CONFIG_DIR/101.json" ;;
+    esac
     ;;
   *) exit 91 ;;
 esac
@@ -110,6 +118,39 @@ for pair in '101:community-script' '102:other;proxmox-helper-scripts' '103:commu
   printf '{"tags":"%s","description":"tags: community-script"}\n' "${pair#*:}" >"$PVE_CONFIG_DIR/${pair%%:*}.json"
 done
 printf '{"description":"community-script;community-script"}\n' >"$PVE_CONFIG_DIR/104.json"
+
+inventory 105 102 101 103 104
+configure 'CONTAINER_MODE=all' 'BACKUP=yes' 'BACKUP_STORAGE=local'
+run 0 --preview
+assert_line "$TMPDIR/out" 'Effective mode: all'
+assert_line "$TMPDIR/out" 'Selected now (3): 101,102,105'
+assert_line "$TMPDIR/out" 'Skipped IDs: 103:untagged,104:untagged'
+run 0 --preview 103,900,102
+assert_line "$TMPDIR/out" 'Effective mode: include'
+assert_line "$TMPDIR/out" 'Selected now (2): 103,102'
+assert_line "$TMPDIR/out" 'Missing or non-local IDs: 900'
+absent_event '/config$'
+absent_event '^(download|upstream:|healthcheck:)'
+inventory 106 102
+run 1 --preview
+assert_line "$TMPDIR/out" 'Selected now (1): 102'
+assert_line "$TMPDIR/out" '[ERROR] Incomplete preview; eligibility lookup failed for: 106'
+absent_event '^(download|upstream:|healthcheck:)'
+PVE_INVENTORY_FAIL=yes run 1 --preview
+absent_event '^(download|upstream:|healthcheck:)'
+run 2 --preview --dry-run
+absent_event '.*'
+run 2 --preview 102 local
+absent_event '.*'
+for path in "$UPDATE_COMMUNITY_APPS_LOG_DIR" "$UPDATE_COMMUNITY_APPS_CACHE_DIR" "$UPDATE_COMMUNITY_APPS_STATUS_FILE" "$UPDATE_COMMUNITY_APPS_LOCK_FILE" "$TEST_NOTIFY" "$TEST_HC_BODY"; do
+  [ ! -e "$path" ] || fail "preview wrote $path"
+done
+cmp "$UPDATE_COMMUNITY_APPS_CONFIG_FILE" "$TMPDIR/saved-settings"
+inventory 102
+run 0 --dry-run
+event download
+event 'upstream:102:dry=yes:backup=yes:storage=local:reboot=no'
+echo 'ok - preview reads selection only and differs from upstream dry-run'
 
 inventory 105 102 101 103 104
 configure 'CONTAINERS="102, 101,102,00101,900"'
@@ -264,6 +305,34 @@ run 2
 [ ! -e "$TMPDIR/not-executed" ]
 absent_event '.*'
 echo 'ok - invalid, empty and conflicting settings never reach discovery or upstream'
+
+for mode in all exclude; do
+  for id in 101 105; do printf '{"tags":"community-script"}\n' >"$PVE_CONFIG_DIR/$id.json"; done
+  printf '{"tags":"other"}\n' >"$PVE_CONFIG_DIR/103.json"
+  inventory 105 103 102 101
+  configure "CONTAINER_MODE=$mode"
+  TEST_NEXT_TAGS=narrow run 1
+  status 'last_invocation_selected_ids=102'
+  status 'last_invocation_skipped_ids=103:untagged,101:tag_removed_before_dispatch,105:config_lookup_failed_before_dispatch'
+  status 'last_invocation_eligibility_errors=105'
+  event 'upstream:102:dry=no:backup=no:storage=:reboot=no'
+  event 'healthcheck:/fail'
+done
+inventory 101
+printf '{"tags":"community-script"}\n' >"$PVE_CONFIG_DIR/101.json"
+TEST_NEXT_TAGS=remove-only run 0
+status 'last_invocation_reason=no_local_selection'
+status 'last_invocation_skipped_ids=101:tag_removed_before_dispatch'
+absent_event '^upstream:'
+printf '{"tags":"community-script"}\n' >"$PVE_CONFIG_DIR/101.json"
+TEST_NEXT_TAGS=fail-only run 1
+status 'last_invocation_reason=eligibility_lookup_failed'
+status 'last_invocation_skipped_ids=101:config_lookup_failed_before_dispatch'
+absent_event '^upstream:'
+TEST_NEXT_TAGS=remove-only run 0 101
+event 'upstream:101:dry=no:backup=no:storage=:reboot=no'
+absent_event '/config$'
+echo 'ok - dispatch rechecks tags in dynamic modes without expanding selection or filtering explicit IDs'
 
 configure 'CONTAINERS=101,102' 'BACKUP=yes' 'BACKUP_STORAGE=local'
 inventory 101 102

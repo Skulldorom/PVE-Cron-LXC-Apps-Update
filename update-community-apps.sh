@@ -33,6 +33,7 @@ ALLOW_CACHED_UPSTREAM="${ALLOW_CACHED_UPSTREAM:-yes}"
 HEALTHCHECK_URL="${HEALTHCHECK_URL:-}"
 REFRESH_ONLY=no
 STATUS_ONLY=no
+PREVIEW_ONLY=no
 CLI_DRY_RUN=no
 CLI_HAS_CONTAINERS=no
 CLI_CONTAINERS=""
@@ -249,9 +250,16 @@ join_ids() { local IFS=,; printf '%s' "$*"; }
 case "${1:-}" in
   --refresh-upstream-cache) REFRESH_ONLY=yes ;;
   --status) STATUS_ONLY=yes ;;
+  --preview) PREVIEW_ONLY=yes; shift ;;
   --dry-run) CLI_DRY_RUN=yes; shift ;;
-  --help|-h) echo "Usage: $0 [--dry-run|--status|--refresh-upstream-cache] [container_ids] [backup_storage] [dry-run]"; exit 0 ;;
+  --help|-h)
+    printf 'Usage: %s [--dry-run] [container_ids] [backup_storage] [dry-run]\n       %s --preview [container_ids]\n       %s --status|--refresh-upstream-cache\n' "$0" "$0" "$0"
+    exit 0 ;;
 esac
+if [ "$PREVIEW_ONLY" = yes ] && [ "$#" -gt 1 ]; then
+  echo '[ERROR] Expected --preview [container_ids]' >&2
+  exit 2
+fi
 if [ "$STATUS_ONLY" = no ] && [ "$REFRESH_ONLY" = no ]; then
   if [ "$#" -gt 0 ]; then
     if [ "$#" -gt 3 ] || { [ "$#" -eq 3 ] && [ "$3" != dry-run ]; }; then
@@ -293,6 +301,40 @@ fi
 
 NODE_NAME="$(hostname -s 2>/dev/null || true)"
 declare -A LXC_LABELS=()
+validate_effective_selection() {
+  local error
+  if ! error=$(validate_selection "$CONTAINER_MODE" "$CONTAINERS" "$EXCLUDE_CONTAINERS" "$CLI_HAS_CONTAINERS") ||
+     ! error=$(validate_selection "$EFFECTIVE_CONTAINER_MODE" "$ACTIVE_INCLUDE_IDS" "$ACTIVE_EXCLUSION_IDS"); then
+    echo "[ERROR] $error" >&2
+    return 2
+  fi
+}
+
+if [ "$PREVIEW_ONLY" = yes ]; then
+  validate_effective_selection || exit 2
+  if ! discover_local_lxcs; then
+    echo "[ERROR] $INVENTORY_ERROR" >&2
+    exit 1
+  fi
+  select_local_lxcs "$EFFECTIVE_CONTAINER_MODE" "$ACTIVE_INCLUDE_IDS" "$ACTIVE_EXCLUSION_IDS"
+  printf 'Read-only selection preview (no upstream execution)\n'
+  printf 'Configured mode: %s\nEffective mode: %s\n' "$CONTAINER_MODE" "$EFFECTIVE_CONTAINER_MODE"
+  printf 'Configured include IDs: %s\nConfigured exclusions: %s\n' "${CONTAINERS:-none}" "${EXCLUDE_CONTAINERS:-none}"
+  preview_ids=$(join_ids "${SELECTED_IDS[@]}")
+  printf 'Selected now (%s): %s\n' "${#SELECTED_IDS[@]}" "${preview_ids:-none}"
+  if [ "${#MISSING_IDS[@]}" -gt 0 ]; then
+    printf 'Missing or non-local IDs: %s\n' "$(join_ids "${MISSING_IDS[@]}")"
+  fi
+  if [ "${#SKIPPED_IDS[@]}" -gt 0 ]; then
+    printf 'Skipped IDs: %s\n' "$(join_ids "${SKIPPED_IDS[@]}")"
+  fi
+  if [ "${#ELIGIBILITY_ERRORS[@]}" -gt 0 ]; then
+    printf '[ERROR] Incomplete preview; eligibility lookup failed for: %s\n' "$(join_ids "${ELIGIBILITY_ERRORS[@]}")" >&2
+    exit 1
+  fi
+  exit 0
+fi
+
 TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S')"
 TIMESTAMP_FILE="$(date '+%Y%m%d_%H%M%S')"
 LOG_DIR="${UPDATE_COMMUNITY_APPS_LOG_DIR:-/var/log}"
@@ -349,11 +391,7 @@ elif [ "$REFRESH_ONLY" = yes ]; then
   # Only the settings used to download/validate the upstream script matter here.
   [[ "$UPSTREAM_SCRIPT_URL" =~ ^https?://[^[:space:]]+$ ]] || { echo "[ERROR] Invalid upstream script URL" >&2; exit 2; }
 else
-  if ! selection_error=$(validate_selection "$CONTAINER_MODE" "$CONTAINERS" "$EXCLUDE_CONTAINERS" "$CLI_HAS_CONTAINERS") ||
-     ! selection_error=$(validate_selection "$EFFECTIVE_CONTAINER_MODE" "$ACTIVE_INCLUDE_IDS" "$ACTIVE_EXCLUSION_IDS"); then
-    echo "[ERROR] $selection_error" >&2
-    exit 2
-  fi
+  validate_effective_selection || exit 2
   BACKUP=$(normalize_bool "$BACKUP") || { echo "[ERROR] Invalid BACKUP value" >&2; exit 2; }
   NOTIFY=$(normalize_bool "$NOTIFY") || { echo "[ERROR] Invalid NOTIFY value" >&2; exit 2; }
   AUTO_REBOOT=$(normalize_bool "$AUTO_REBOOT") || { echo "[ERROR] Invalid AUTO_REBOOT value" >&2; exit 2; }
@@ -761,15 +799,20 @@ else
     elif ! discover_local_lxcs; then
       preflight_inventory_failure
     else
-      # Cache refresh can be slow. Recheck locality immediately before dispatch,
-      # intersecting the first selection without enrolling any new IDs.
+      # Recheck only the original selection; newly local or tagged IDs wait
+      # for the next invocation. Explicit include IDs remain tag-independent.
       dispatch_ids=()
       for id in "${SELECTED_IDS[@]}"; do
-        if [[ ${LXC_LABELS[$id]+local} ]]; then
-          dispatch_ids+=("$id")
-        else
+        if [[ ! ${LXC_LABELS[$id]+local} ]]; then
           MISSING_IDS+=("$id")
           SKIPPED_IDS+=("$id:departed_before_dispatch")
+        elif [ "$EFFECTIVE_CONTAINER_MODE" = include ] || check_community_tags "$id"; then
+          dispatch_ids+=("$id")
+        elif [ "$?" -eq 2 ]; then
+          ELIGIBILITY_ERRORS+=("$id")
+          SKIPPED_IDS+=("$id:config_lookup_failed_before_dispatch")
+        else
+          SKIPPED_IDS+=("$id:tag_removed_before_dispatch")
         fi
       done
       SELECTED_IDS=("${dispatch_ids[@]}")

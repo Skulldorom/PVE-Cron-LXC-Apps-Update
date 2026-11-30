@@ -349,7 +349,9 @@ write_logrotate_config() {
   local retention_days="${1:-28}"
   local cron_rotations="${2:-3}"
 
-  cat >"$LOGROTATE_FILE" <<EOF
+  local tmp
+  tmp=$(mktemp "${LOGROTATE_FILE}.tmp.XXXXXX") || return 1
+  if ! cat >"$tmp" <<EOF
 # Timestamped worker logs created by update-community-apps.sh.
 # These files do not receive additional writes after each run finishes, so
 # maxage is the retention mechanism that removes old timestamped logs.
@@ -375,6 +377,12 @@ write_logrotate_config() {
     copytruncate
 }
 EOF
+  then
+    rm -f -- "$tmp"; return 1
+  fi
+  if ! chmod 0644 "$tmp" || ! mv -Tf -- "$tmp" "$LOGROTATE_FILE"; then
+    rm -f -- "$tmp"; return 1
+  fi
 }
 
 current_log_retention() {
@@ -398,7 +406,9 @@ change_log_retention() {
     return
   fi
 
-  write_logrotate_config "$retention" 3
+  if ! write_logrotate_config "$retention" 3; then
+    msg_error "Could not save logrotate configuration."; return 0
+  fi
   msg_ok "Log retention set to ${retention} days in ${LOGROTATE_FILE}"
   echo ""
   read -rp "Press Enter to continue..."
@@ -472,40 +482,103 @@ logs_menu() {
   done
 }
 
-# Match installed script paths literally; leave unrelated cron lines intact.
+# Recognize the updater command, not comments or other jobs mentioning its path.
 cron_entries() {
   local action=$1
-  awk -v worker="$LOCAL_SCRIPT" -v wrapper="$WRAPPER_SCRIPT" -v action="$action" '
-    { matches = index($0, worker) || index($0, wrapper) }
+  CRON_REPLACEMENT=${2:-} awk -v worker="$LOCAL_SCRIPT" -v wrapper="$WRAPPER_SCRIPT" -v action="$action" '
+    function unquote(s) {
+      if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) return substr(s, 2, length(s)-2)
+      return s
+    }
+    {
+      if ($1 ~ /^@/) command = 2
+      else if ($1 ~ /^[0-9*]/ && NF >= 6) command = 6
+      else command = 0
+      if (!command) {
+        if (action == "replace") print
+        next
+      }
+      # Also accept cron entries using environment assignments or bash.
+      while ($command ~ /^[a-zA-Z_][a-zA-Z_0-9]*=/) command++
+      path = unquote($command)
+      if (path ~ /(^|\/)bash$/) path = unquote($(command+1))
+      matches = $1 !~ /^#/ && (path == worker || path == wrapper)
+    }
     action == "first" && matches { print; exit }
-    action == "other" && !matches { print }
+    action == "all" && matches { print }
+    action == "replace" {
+      if (!matches) print
+      else if (!replaced++) {
+        if (ENVIRON["CRON_REPLACEMENT"] != "") print ENVIRON["CRON_REPLACEMENT"]
+      }
+    }
+    END {
+      if (action == "replace" && !replaced && ENVIRON["CRON_REPLACEMENT"] != "") print ENVIRON["CRON_REPLACEMENT"]
+    }
   '
 }
 
-get_cron_entry() { crontab -l -u root 2>/dev/null | cron_entries first || true; }
-
-replace_cron_entry() {
-  local entry=$1 existing
-  existing=$(crontab -l -u root 2>/dev/null || true)
-  {
-    if [ -n "$existing" ]; then cron_entries other <<<"$existing"; fi
-    if [ -n "$entry" ]; then printf '%s\n' "$entry"; fi
-  } | crontab -u root -
+read_crontab() {
+  local error output diagnostic code=0
+  error=$(mktemp) || { msg_error "Cannot capture crontab diagnostics."; return 1; }
+  output=$(LC_ALL=C crontab -l -u root 2>"$error") || code=$?
+  diagnostic=$(<"$error")
+  rm -f -- "$error"
+  if [ "$code" -eq 0 ] && [ -z "$diagnostic" ]; then
+    printf '%s' "$output"
+  elif [ "$code" -eq 1 ] && [ -z "$output" ] && [ "$diagnostic" = 'no crontab for root' ]; then
+    return 0
+  else
+    msg_error "Cannot read root crontab (exit $code): ${diagnostic:-no diagnostic}. No cron changes applied."
+    return 1
+  fi
 }
 
-# ── Config file management ──────────────────────────────────────────────────
-write_config() {
-  # Write current settings to the config file. Cron now invokes the worker
-  # directly; the worker reads this config with a constrained parser (no
-  # shell `source`), so arbitrary commands cannot be executed from config.
+get_cron_entry() {
+  local existing
+  existing=$(read_crontab) || return 1
+  cron_entries first <<<"$existing"
+}
+
+replace_cron_entry() {
+  local entry=$1 expected=$2 existing replacement
+  existing=$(read_crontab) || return 1
+  if [ "$existing" != "$expected" ]; then
+    msg_error "Root crontab changed while preparing the operation. No cron changes applied; retry."
+    return 1
+  fi
+  # Finish preparing the entire input before handing any of it to crontab.
+  replacement=$(printf '%s' "$existing" | cron_entries replace "$entry") || { msg_error "Could not prepare root crontab."; return 1; }
+  if [ "$existing" != "$replacement" ]; then
+    if ! crontab -u root - <<<"$replacement"; then
+      msg_error "Could not install root crontab. Check crontab -l before retrying."
+      return 1
+    fi
+  fi
+}
+
+# Stage next to each destination so publishing is a rename, not a copy over
+# the live file. Save old files for rollback if a later step fails.
+stage_file() {
+  local dest=$1 i=${#destinations[@]}
+  stage=$(mktemp "${dest}.tmp.XXXXXX") || { msg_error "Cannot stage $dest."; return 1; }
+  destinations+=("$dest") staged+=("$stage") backups+=("")
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    if [ ! -f "$dest" ] && [ ! -L "$dest" ]; then
+      msg_error "Not a regular file: $dest"; return 1
+    fi
+    backups[i]=$(mktemp "${dest}.rollback.XXXXXX") || { msg_error "Cannot stage rollback for $dest."; return 1; }
+    if ! cp -aT -- "$dest" "${backups[i]}"; then
+      msg_error "Cannot save previous $dest."; return 1
+    fi
+  fi
+}
+
+stage_config() {
   local storage=$1 notify=$2 backup=$3 dry=$4
-
-  local tmp config_dir
-  config_dir=$(dirname "$CONFIG_FILE")
-  mkdir -p "$config_dir" || { msg_error "Failed to create config directory: $config_dir"; return 1; }
-  tmp=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX") || return 1
-
-  if ! cat > "$tmp" <<CFGEOF
+  mkdir -p -- "$(dirname -- "$CONFIG_FILE")" || { msg_error "Cannot create config directory."; return 1; }
+  stage_file "$CONFIG_FILE" || return 1
+  if ! cat > "$stage" <<CFGEOF
 # Community Apps Update — configuration
 # Generated by install.sh on $(date)
 CONTAINER_MODE="${CONTAINER_MODE:-include}"
@@ -521,32 +594,70 @@ DRY_RUN="${dry}"
 HEALTHCHECK_URL="${HEALTHCHECK_URL:-}"
 CFGEOF
   then
-    rm -f "$tmp"; return 1
+    msg_error "Cannot write configuration: $CONFIG_FILE"; return 1
   fi
-  mv -f "$tmp" "$CONFIG_FILE" || { rm -f "$tmp"; return 1; }
-  write_wrapper
 }
 
-write_wrapper() {
-  # Retain the legacy wrapper for backward compatibility with any cron entry
-  # that still references it, but the wrapper simply delegates to the worker.
-  local tmp
-  tmp=$(mktemp "${WRAPPER_SCRIPT}.tmp.XXXXXX") || return 1
-  if ! cat > "$tmp" <<WREOF
-#!/bin/bash
-# Community Apps Update — legacy cron wrapper (compatibility shim)
-# New installs point cron directly at the worker; this shim only exists so
-# pre-existing cron entries keep working unchanged.
-set -uo pipefail
-exec "${LOCAL_SCRIPT}" "\$@"
-WREOF
-  then
-    rm -f "$tmp"; return 1
-  fi
-  if ! chmod 0755 "$tmp" || ! mv -f "$tmp" "$WRAPPER_SCRIPT"; then
-    rm -f "$tmp"; return 1
+stage_wrapper() {
+  stage_file "$WRAPPER_SCRIPT" || return 1
+  if ! {
+    printf '%s\n' '#!/bin/bash' '# Legacy cron wrapper (compatibility shim)' 'set -uo pipefail' &&
+      printf 'exec %q "$@"\n' "$LOCAL_SCRIPT"
+  } >"$stage" || ! chmod 0755 "$stage"; then
+    msg_error "Cannot generate legacy wrapper: $WRAPPER_SCRIPT"; return 1
   fi
 }
+
+stage_worker() {
+  local candidate=$1
+  stage_file "$LOCAL_SCRIPT" || return 1
+  if [ ! -s "$candidate" ] || ! bash -n "$candidate" || ! install -m 0755 -- "$candidate" "$stage"; then
+    msg_error "Cannot install worker: $LOCAL_SCRIPT"; return 1
+  fi
+}
+
+persist_installation() (
+  local candidate=$1 config=$2 change_cron=$3 expected=$4 entry=$5
+  shift 5
+  local stage i committed=0 published=0
+  local -a destinations=() staged=() backups=()
+  # shellcheck disable=SC2317 # Called by the EXIT trap in this subshell.
+  recover_installation() {
+    local result=$? i dest previous
+    if [ "$committed" -eq 0 ] && [ "$published" -gt 0 ]; then
+      for ((i=published-1; i>=0; i--)); do
+        dest=${destinations[i]} previous=${backups[i]}
+        if [ -n "$previous" ]; then
+          if ! mv -Tf -- "$previous" "$dest"; then
+            msg_error "Rollback failed for $dest. Previous file retained at $previous."
+            backups[i]=''
+          fi
+        elif ! rm -f -- "$dest"; then
+          msg_error "Rollback could not remove new file: $dest"
+        fi
+      done
+    fi
+    for i in "${staged[@]}" "${backups[@]}"; do
+      [ -z "$i" ] || rm -f -- "$i"
+    done
+    return "$result"
+  }
+  trap recover_installation EXIT
+  # Finish staging everything before publishing any live files.
+  if [ -n "$candidate" ]; then stage_worker "$candidate" || return 1; fi
+  stage_wrapper || return 1
+  if [ "$config" = yes ]; then stage_config "$@" || return 1; fi
+  for i in "${!staged[@]}"; do
+    if ! mv -Tf -- "${staged[i]}" "${destinations[i]}"; then
+      msg_error "Cannot publish ${destinations[i]}."; return 1
+    fi
+    published=$((published + 1))
+  done
+  # crontab installs the replacement as a unit. Never blindly write an old
+  # snapshot back after an error; another editor may have changed it.
+  if [ "$change_cron" = yes ]; then replace_cron_entry "$entry" "$expected" || return 1; fi
+  committed=1
+)
 
 read_config() {
   local file="$CONFIG_FILE"
@@ -565,38 +676,43 @@ read_config() {
   fi
 }
 
-# ── Schedule from crontab ────────────────────────────────────────────────────
-get_schedule() {
-  # Returns "min hour day month dow" from the cron entry, or the default.
-  local entry
-  entry=$(get_cron_entry)
-  [ -n "$entry" ] || { echo "0 0 * * 0"; return 0; }
-  echo "$entry" | awk '{print $1,$2,$3,$4,$5}'
+schedule_fields() {
+  if [ -z "$1" ]; then
+    echo '0 0 * * 0'
+  else
+    awk 'NF < 6 || $1 ~ /^@/ { exit 1 } { print $1,$2,$3,$4,$5 }' <<<"$1"
+  fi
 }
+
 # ── Migration from previous installation ─────────────────────────────────────
 migrate_legacy_config() {
-  # Convert the previous /etc/update-community-apps/config (wrapper + source
-  # model) into the new /etc/update-community-apps.conf, preserving settings.
-  [ -f "$CONFIG_FILE" ] && return 0
-  [ -f "$OLD_CONFIG_FILE" ] || return 0
+  # A worker update can be part of this transaction so a failed migration
+  # doesn't leave the new worker installed with only the old config layout.
+  local candidate=${1:-}
+  if [ -f "$CONFIG_FILE" ] || [ ! -f "$OLD_CONFIG_FILE" ]; then
+    if [ -n "$candidate" ]; then persist_installation "$candidate" no no '' '' || return 1; fi
+    return 0
+  fi
 
   # Keep migration settings scoped to this operation, not later menu actions.
   local CONTAINER_MODE CONTAINERS EXCLUDE_CONTAINERS CONFIG_LOAD_ERROR
   local BACKUP_STORAGE BACKUP NOTIFY DRY_RUN AUTO_REBOOT UPSTREAM_REFRESH ALLOW_CACHED_UPSTREAM HEALTHCHECK_URL
   read_config || return 1
-  if [ "$CONTAINER_MODE" = include ] && [ -z "$CONTAINERS" ]; then return 0; fi
-
-  msg_info "Migrating configuration from ${OLD_CONFIG_FILE} to ${CONFIG_FILE}..."
-  write_config "$BACKUP_STORAGE" "$NOTIFY" "$BACKUP" "$DRY_RUN" || return 1
-
-  # Point any existing cron entry at the worker, preserving the schedule.
-  local entry old_sched
-  entry=$(get_cron_entry)
-  if [ -n "$entry" ]; then
-    old_sched=$(echo "$entry" | awk '{print $1,$2,$3,$4,$5}')
-    replace_cron_entry "${old_sched} ${LOCAL_SCRIPT} >>${LOG_FILE} 2>&1" || return 1
-    msg_ok "Cron entry updated to invoke ${LOCAL_SCRIPT} directly (schedule preserved)."
+  if [ "$CONTAINER_MODE" = include ] && [ -z "$CONTAINERS" ]; then
+    if [ -n "$candidate" ]; then persist_installation "$candidate" no no '' '' || return 1; fi
+    return 0
   fi
+
+  local existing entry schedule change_cron=no replacement=''
+  existing=$(read_crontab) || return 1
+  entry=$(cron_entries first <<<"$existing") || return 1
+  if [ -n "$entry" ]; then
+    schedule=$(schedule_fields "$entry") || { msg_error "Cannot migrate this cron schedule automatically."; return 1; }
+    change_cron=yes
+    replacement="$schedule $LOCAL_SCRIPT >>$LOG_FILE 2>&1"
+  fi
+  msg_info "Migrating configuration from ${OLD_CONFIG_FILE} to ${CONFIG_FILE}..."
+  persist_installation "$candidate" yes "$change_cron" "$existing" "$replacement" "$BACKUP_STORAGE" "$NOTIFY" "$BACKUP" "$DRY_RUN" || return 1
 
   msg_ok "Migration complete. Legacy config kept at ${OLD_CONFIG_FILE}."
 }
@@ -771,8 +887,11 @@ edit_config() {
   local dry="${DRY_RUN:-no}"
 
   # Parse current schedule
-  local cur_min cur_hour cur_day cur_month cur_dow
-  read -r cur_min cur_hour cur_day cur_month cur_dow <<< "$(get_schedule)"
+  local cur_min cur_hour cur_day cur_month cur_dow existing entry schedule
+  existing=$(read_crontab) || return 0
+  entry=$(cron_entries first <<<"$existing") || return 0
+  schedule=$(schedule_fields "$entry") || { msg_error "Unsupported cron schedule; edit it manually first."; return 0; }
+  read -r cur_min cur_hour cur_day cur_month cur_dow <<<"$schedule"
 
   local selection_changed=no schedule_changed=no
   # Canceling any edit prompt aborts before config/wrapper/cron changes.
@@ -914,17 +1033,17 @@ Apply changes?" 22 76; then
     return
   fi
 
-  # ── Write config + wrapper + update crontab ──────────────────────────────
-  write_config "$storage" "$notify" "$backup" "$dry"
-
+  local change_cron=no replacement='' command cron_time
+  cron_time="$cur_min $cur_hour $cur_day $cur_month $cur_dow"
   if [ "$selection_changed" = yes ] || [ "$legacy" = yes ]; then
-    replace_cron_entry "${cur_min} ${cur_hour} ${cur_day} ${cur_month} ${cur_dow} ${LOCAL_SCRIPT} >>${LOG_FILE} 2>&1"
+    change_cron=yes
+    replacement="$cron_time $LOCAL_SCRIPT >>$LOG_FILE 2>&1"
   elif [ "$schedule_changed" = yes ]; then
-    local entry command
-    entry=$(get_cron_entry)
-    command=$(awk '{ sub(/^[[:space:]]*([^[:space:]]+[[:space:]]+){5}/, ""); print }' <<<"$entry")
-    replace_cron_entry "${cur_min} ${cur_hour} ${cur_day} ${cur_month} ${cur_dow} ${command:-${LOCAL_SCRIPT} >>${LOG_FILE} 2>&1}"
+    change_cron=yes
+    command=$(awk '{ sub(/^[[:space:]]*([^[:space:]]+[[:space:]]+){5}/, ""); print }' <<<"$entry") || return 0
+    replacement="$cron_time ${command:-$LOCAL_SCRIPT >>$LOG_FILE 2>&1}"
   fi
+  persist_installation '' yes "$change_cron" "$existing" "$replacement" "$storage" "$notify" "$backup" "$dry" || return 0
 
   msg_ok "Configuration updated."
   msg_ok "Schedule: ${schedule_desc}"
@@ -973,11 +1092,18 @@ show_status() {
     msg_error "Script not installed"
   fi
 
-  if crontab -l -u root 2>/dev/null | grep -qE "${LOCAL_SCRIPT}|${WRAPPER_SCRIPT}"; then
-    local entry cron_fields schedule_desc
-    entry=$(get_cron_entry)
-    cron_fields=$(echo "$entry" | awk '{print $1,$2,$3,$4,$5}')
-    schedule_desc=$(cron_to_human "$cron_fields" 2>/dev/null || echo "$cron_fields")
+  local entry cron_fields schedule_desc
+  local -a fields
+  if ! entry=$(get_cron_entry); then
+    msg_error "Cron status unavailable."
+  elif [ -n "$entry" ]; then
+    if cron_fields=$(schedule_fields "$entry"); then
+      read -ra fields <<<"$cron_fields"
+      schedule_desc=$(cron_to_human "${fields[@]}" 2>/dev/null || echo "$cron_fields")
+    else
+      schedule_desc=${entry%%[[:space:]]*}
+      schedule_desc=${schedule_desc:-custom schedule}
+    fi
     msg_ok "Cron active: ${schedule_desc}"
     echo -e "      Full entry: ${entry}"
   else
@@ -1021,12 +1147,9 @@ view_config() {
   fi
   echo ""
   echo -e "  ${YELLOW}─── Cron Configuration ────────────────────────────────────────${NC}"
-  if crontab -l -u root 2>/dev/null | grep -qE "${LOCAL_SCRIPT}|${WRAPPER_SCRIPT}"; then
-    crontab -l -u root 2>/dev/null | grep -E "${LOCAL_SCRIPT}|${WRAPPER_SCRIPT}"
-  elif crontab -l -u root 2>/dev/null | grep -q "${WRAPPER_SCRIPT}"; then
-    crontab -l -u root 2>/dev/null | grep "${WRAPPER_SCRIPT}"
-  else
-    msg_error "No cron entry configured."
+  local existing entries
+  if existing=$(read_crontab) && entries=$(cron_entries all <<<"$existing"); then
+    if [ -n "$entries" ]; then printf '%s\n' "$entries"; else msg_error "No cron entry configured."; fi
   fi
   echo ""
   read -rp "Press Enter to continue..."
@@ -1069,6 +1192,27 @@ run_now() {
   read -rp "Press Enter to continue..."
 }
 
+# ── Read-only selection preview ─────────────────────────────────────────────
+preview_current_selection() {
+  local CONTAINER_MODE CONTAINERS EXCLUDE_CONTAINERS CONFIG_LOAD_ERROR
+  local BACKUP_STORAGE BACKUP NOTIFY DRY_RUN AUTO_REBOOT UPSTREAM_REFRESH ALLOW_CACHED_UPSTREAM HEALTHCHECK_URL
+  local SELECTION_PREVIEW
+  if ! read_config || ! validate_selection "$CONTAINER_MODE" "$CONTAINERS" "$EXCLUDE_CONTAINERS" >/dev/null; then
+    whiptail --title "Preview Selection" --msgbox "No valid saved container selection. Configure it first." 9 70 || true
+    return 0
+  fi
+  preview_selection "$CONTAINER_MODE" "$CONTAINERS" "$EXCLUDE_CONTAINERS" || true
+  whiptail --title "Preview Selection" --scrolltext --msgbox \
+    "Read-only selection from saved config (no upstream execution).
+
+Mode: $CONTAINER_MODE
+Included: ${CONTAINERS:-none}
+Excluded: ${EXCLUDE_CONTAINERS:-none}
+$SELECTION_PREVIEW
+
+Does not apply positional overrides from a cron entry." 18 76 || true
+}
+
 # ── Dry run ──────────────────────────────────────────────────────────────────
 dry_run() {
   if [ ! -f "$LOCAL_SCRIPT" ]; then
@@ -1104,8 +1248,11 @@ remove_all() {
     return
   fi
 
-  if [ -n "$(get_cron_entry)" ]; then
-    replace_cron_entry ""
+  local existing entry
+  existing=$(read_crontab) || return 0
+  entry=$(cron_entries first <<<"$existing") || return 0
+  if [ -n "$entry" ]; then
+    replace_cron_entry '' "$existing" || return 0
     msg_ok "Removed cron schedule"
   fi
   if [ -f "$LOCAL_SCRIPT" ]; then
@@ -1136,6 +1283,15 @@ remove_all() {
 }
 
 # ── Update ───────────────────────────────────────────────────────────────────
+publish_logrotate_update() {
+  local tmp
+  tmp=$(mktemp "${LOGROTATE_FILE}.tmp.XXXXXX") || return 1
+  if ! install -m 0644 -- "$1" "$tmp" || ! mv -Tf -- "$tmp" "$LOGROTATE_FILE"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
 update_script() {
   if [ ! -f "$LOCAL_SCRIPT" ]; then
     msg_error "No local script found. Use 'Install & Configure' first."
@@ -1143,8 +1299,8 @@ update_script() {
     return
   fi
 
-  local tmp
-  tmp=$(mktemp)
+  local tmp wrapper_written=no
+  tmp=$(mktemp) || { msg_error "Cannot stage worker download."; return 0; }
 
   # ── Update: Worker script ───────────────────────────────────────────────
   msg_info "Downloading latest worker script..."
@@ -1174,8 +1330,12 @@ update_script() {
 
     if whiptail --backtitle "Community Apps Update" --title "Update" \
       --yesno "Update worker script?\n\nCurrent: ${old_hash}\nNew:      ${new_hash}" 10 60; then
-      install -m 0755 "$tmp" "$LOCAL_SCRIPT"
-      rm -f "$tmp"
+      if ! migrate_legacy_config "$tmp"; then
+        rm -f -- "$tmp"
+        return 0
+      fi
+      wrapper_written=yes
+      rm -f -- "$tmp"
       msg_ok "Updated ${LOCAL_SCRIPT}"
     else
       rm -f "$tmp"
@@ -1185,7 +1345,7 @@ update_script() {
 
   # ── Update: Logrotate config ────────────────────────────────────────────
   local logrotate_tmp
-  logrotate_tmp=$(mktemp)
+  logrotate_tmp=$(mktemp) || { msg_error "Cannot stage logrotate download."; return 0; }
   msg_info "Checking logrotate config..."
   if curl -fsSL -o "$logrotate_tmp" "$LOGROTATE_URL"; then
     if [ -f "$LOGROTATE_FILE" ]; then
@@ -1215,7 +1375,11 @@ update_script() {
         echo ""
         if whiptail --backtitle "Community Apps Update" --title "Update Logrotate Config" \
           --yesno "Update logrotate config?\n\nCurrent: ${logrotate_old}\nNew:      ${logrotate_new}" 10 60; then
-          cp "$logrotate_tmp" "$LOGROTATE_FILE"
+          if ! publish_logrotate_update "$logrotate_tmp"; then
+            msg_error "Could not save logrotate configuration."
+            rm -f -- "$logrotate_tmp"
+            return 0
+          fi
           msg_ok "Updated ${LOGROTATE_FILE}"
         else
           msg_info "Logrotate config update skipped."
@@ -1223,7 +1387,11 @@ update_script() {
       fi
     else
       # No existing logrotate config; install it fresh
-      cp "$logrotate_tmp" "$LOGROTATE_FILE"
+      if ! publish_logrotate_update "$logrotate_tmp"; then
+        msg_error "Could not save logrotate configuration."
+        rm -f -- "$logrotate_tmp"
+        return 0
+      fi
       msg_ok "Installed logrotate config to ${LOGROTATE_FILE}"
     fi
   else
@@ -1231,12 +1399,15 @@ update_script() {
   fi
   rm -f "$logrotate_tmp"
 
-  migrate_legacy_config || return 0
   # The wrapper only delegates. Do not rewrite the authoritative config on
   # self-update; this also preserves comments and fields from newer releases.
-  if [ -f "$CONFIG_FILE" ]; then
-    write_wrapper
-    msg_ok "Regenerated ${WRAPPER_SCRIPT} (configuration unchanged)"
+  if [ "$wrapper_written" = no ]; then
+    if [ -f "$CONFIG_FILE" ]; then
+      persist_installation '' no no '' '' || return 0
+      msg_ok "Regenerated ${WRAPPER_SCRIPT} (configuration unchanged)"
+    else
+      migrate_legacy_config || return 0
+    fi
   fi
 
   echo ""
@@ -1462,19 +1633,15 @@ install_and_configure() {
     return
   }
 
-  # ── Step 8: Install script ───────────────────────────────────────────────
+  local tmp existing
+  existing=$(read_crontab) || return 0
   msg_info "Downloading update-community-apps.sh..."
-  local tmp
-  tmp=$(mktemp)
+  tmp=$(mktemp) || { msg_error "Cannot stage worker download."; return 0; }
   if ! curl -fsSL -o "$tmp" "$SCRIPT_URL"; then
     msg_error "Failed to download: ${SCRIPT_URL}"
-    rm -f "$tmp"
-    return
+    rm -f -- "$tmp"
+    return 0
   fi
-
-  install -m 0755 "$tmp" "$LOCAL_SCRIPT"
-  rm -f "$tmp"
-  msg_ok "Installed to ${LOCAL_SCRIPT}"
 
   # Write config file and wrapper script for Edit Config support
   local cron_min cron_hour cron_day cron_month cron_dow
@@ -1485,14 +1652,22 @@ install_and_configure() {
     weekly)  cron_day="*";   cron_month="*"; cron_dow="$DOW" ;;
     monthly) cron_day="$DAY"; cron_month="*"; cron_dow="*" ;;
   esac
-  write_config "$BACKUP_STORAGE" "$NOTIFY" "$BACKUP" "$DRY_RUN"
-  msg_ok "Wrote config to ${CONFIG_FILE}"
+  local replacement="$cron_min $cron_hour $cron_day $cron_month $cron_dow $LOCAL_SCRIPT >>$LOG_FILE 2>&1"
+  if ! persist_installation "$tmp" yes yes "$existing" "$replacement" "$BACKUP_STORAGE" "$NOTIFY" "$BACKUP" "$DRY_RUN"; then
+    rm -f -- "$tmp"
+    return 0
+  fi
+  rm -f -- "$tmp"
+  msg_ok "Installed to ${LOCAL_SCRIPT} and wrote ${CONFIG_FILE}"
 
   if [ "$retained" = no ] || [ ! -f "$LOGROTATE_FILE" ]; then
-    write_logrotate_config 28 4
-    msg_ok "Installed logrotate config to ${LOGROTATE_FILE}"
+    if write_logrotate_config 28 4; then
+      msg_ok "Installed logrotate config to ${LOGROTATE_FILE}"
+    else
+      msg_error "Worker and cron installed, but logrotate configuration could not be saved."
+      return 0
+    fi
   fi
-  replace_cron_entry "${cron_min} ${cron_hour} ${cron_day} ${cron_month} ${cron_dow} ${LOCAL_SCRIPT} >>${LOG_FILE} 2>&1"
   msg_ok "Cron schedule added: ${schedule_desc}"
 
   echo ""
@@ -1519,10 +1694,12 @@ main_menu() {
   while true; do
     banner
 
-    # Show quick status line
-    if crontab -l -u root 2>/dev/null | grep -qE "${LOCAL_SCRIPT}|${WRAPPER_SCRIPT}"; then
-      local active_schedule
-      active_schedule=$(crontab -l -u root 2>/dev/null | grep -E "${LOCAL_SCRIPT}|${WRAPPER_SCRIPT}" | head -1 | awk '{print $1,$2,$3,$4,$5}')
+    # Show quick status line without treating an unreadable crontab as absent.
+    local entry active_schedule
+    if ! entry=$(get_cron_entry); then
+      echo -e "  ${YELLOW}Status: Cron unavailable${NC}"
+    elif [ -n "$entry" ]; then
+      active_schedule=$(schedule_fields "$entry" || printf '%s' 'custom schedule')
       echo -e "  ${GREEN}Status: Active — ${active_schedule}${NC}"
     else
       echo -e "  ${YELLOW}Status: Not configured${NC}"
@@ -1531,13 +1708,14 @@ main_menu() {
 
     local choice
     choice=$(whiptail --backtitle "Community Apps Update" --title "Main Menu" \
-      --menu "Select an option:" 21 65 11 \
+      --menu "Select an option:" 22 76 12 \
       "Install"    "Install script & configure cron schedule" \
       "Update"     "Update local script from GitHub" \
       "Status"     "Show installation status & last run" \
       "Edit"       "Edit containers, schedule & settings" \
       "Remove"     "Remove cron schedule & local script" \
-      "Dry Run"    "Check for updates without applying (dry-run)" \
+      "Preview"    "Show saved container selection without running upstream" \
+      "Dry Run"    "Check app versions via upstream; may start LXCs" \
       "Run Now"    "Run update script now (manual trigger)" \
       "Refresh Cache" "Refresh cached upstream update-apps.sh" \
       "Logs"       "Manage retention, view logs, delete logs" \
@@ -1551,6 +1729,7 @@ main_menu() {
       "Status")  show_status ;;
       "Edit") edit_config ;;
       "Remove")  remove_all ;;
+      "Preview") preview_current_selection ;;
       "Dry Run") dry_run ;;
       "Run Now") run_now ;;
       "Refresh Cache") refresh_upstream_cache ;;
@@ -1563,7 +1742,7 @@ main_menu() {
 
 # ── Entry point ──────────────────────────────────────────────────────────────
 if [ "${1:-}" = "--migrate-only" ]; then
-  migrate_legacy_config
+  migrate_legacy_config || exit 1
   exit 0
 fi
 

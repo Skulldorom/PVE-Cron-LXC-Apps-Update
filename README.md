@@ -9,7 +9,7 @@ PVE-Cron-LXC-Apps-Update automates scheduled **application-level** updates for s
 - Explicit LXC include list by default; opt-in dynamic exclusion or automatic enrollment
 - Optional `vzdump` backup before application updates
 - Daily, weekly, or monthly cron scheduling
-- Manual run and dry-run modes
+- Manual run, read-only selection preview, and upstream dry-run modes
 - Proxmox notification summaries
 - Optional Healthchecks.io-compatible monitoring
 - Last-known-good upstream `update-apps.sh` cache for transient GitHub/raw CDN failures
@@ -37,6 +37,7 @@ The installer previews the selected local containers, writes `/etc/update-commun
 
 ```bash
 /usr/local/bin/update-community-apps.sh --status
+/usr/local/bin/update-community-apps.sh --preview
 /usr/local/bin/update-community-apps.sh --dry-run
 /usr/local/bin/update-community-apps.sh
 /usr/local/bin/update-community-apps.sh --refresh-upstream-cache
@@ -56,7 +57,7 @@ Use **Edit → Containers** in the installer to change the selection. Existing i
 
 Dynamic modes match the exact tags `community-script` and `proxmox-helper-scripts`. Newly created or migrated-in tagged LXCs can be updated automatically. Missing IDs are not removed from settings; Proxmox can reuse an ID for a different LXC. Stopped local LXCs remain selectable. Positional IDs always override the saved mode with an explicit include list.
 
-An empty effective selection is a successful no-op; failure to read or parse inventory stops the run. Upstream dry-run does not run backups or app updates but can start stopped LXCs and repair their updater entrypoint. Use the installer preview for selection without those effects. See the [configuration guide](docs/guide/configuration.md) for details.
+An empty effective selection is a successful no-op; failure to read or parse inventory stops the run. Upstream dry-run does not run backups or app updates but can start stopped LXCs and repair their updater entrypoint. Use installer **Preview** or `--preview` to inspect selection without downloading or running upstream. See the [configuration guide](docs/guide/configuration.md) for details.
 
 ## Documentation
 
